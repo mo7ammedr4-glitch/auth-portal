@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>بوابة الدخول وإدارة الحسابات</title>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --muted: #94a3b8; --text: #f8fafc;
+      --accent: #38bdf8; --danger: #f87171; --ok: #4ade80; --border: #334155;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); min-height: 100vh; display: grid; place-items: center; padding: 16px; }
+    .wrap { width: 100%; max-width: 980px; display: grid; gap: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px; }
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+    button { cursor: pointer; border: 1px solid var(--border); background: #0f172a; color: var(--text); padding: 10px 14px; border-radius: 8px; font-weight: 600; }
+    button.primary { background: var(--accent); color: #0f172a; border-color: var(--accent); }
+    button.danger { background: #7f1d1d; border-color: #ef4444; }
+    button.active { outline: 2px solid var(--accent); }
+    .grid { display: grid; gap: 12px; }
+    label { display: grid; gap: 6px; font-size: 14px; color: var(--muted); }
+    input { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: #0f172a; color: var(--text); }
+    .msg { margin-top: 12px; padding: 10px 12px; border-radius: 8px; font-size: 14px; display: none; }
+    .msg.ok { display: block; background: rgba(74, 222, 128, .15); color: var(--ok); }
+    .msg.err { display: block; background: rgba(248, 113, 113, .15); color: var(--danger); }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 14px; }
+    th, td { border-bottom: 1px solid var(--border); padding: 10px 8px; text-align: right; }
+    .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .topbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .hint { color: var(--muted); font-size: 13px; line-height: 1.6; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #0f172a; border: 1px solid var(--border); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card topbar">
+      <div>
+        <h2 style="margin:0 0 4px;">بوابة الدخول وإدارة الحسابات</h2>
+        <div class="hint" id="sessionInfo">غير مسجل دخول</div>
+      </div>
+      <div class="row-actions">
+        <button id="btnRefreshAdmin" style="display:none;">تحديث اللوحة</button>
+        <button id="btnLogout" style="display:none;" class="danger">تسجيل الخروج</button>
+      </div>
+    </div>
+
+    <div class="card" id="authCard">
+      <div class="tabs">
+        <button class="tab active" data-tab="login">تسجيل الدخول</button>
+        <button class="tab" data-tab="register">إنشاء حساب</button>
+        <button class="tab" data-tab="forgot">نسيت كلمة السر</button>
+      </div>
+
+      <form id="loginForm" class="grid">
+        <label>البريد الإلكتروني <input type="email" id="loginEmail" required autocomplete="email" /></label>
+        <label>كلمة المرور <input type="password" id="loginPass" required autocomplete="current-password" /></label>
+        <button class="primary" type="submit">دخول</button>
+      </form>
+
+      <form id="registerForm" class="grid" style="display:none;">
+        <label>الاسم <input type="text" id="regName" required /></label>
+        <label>البريد الإلكتروني <input type="email" id="regEmail" required autocomplete="email" /></label>
+        <label>كلمة المرور (8 أحرف على الأقل) <input type="password" id="regPass" minlength="8" required autocomplete="new-password" /></label>
+        <button class="primary" type="submit">إنشاء الحساب</button>
+      </form>
+
+      <form id="forgotForm" class="grid" style="display:none;">
+        <label>البريد الإلكتروني للحساب <input type="email" id="fpEmail" required /></label>
+        <div class="row-actions">
+          <button type="button" id="sendCodeBtn">طلب رمز تحقق</button>
+          <span class="hint" id="otpPreview"></span>
+        </div>
+        <p class="hint" style="margin:0;">الرمز بيتطبع في طرفية الخادم (Console) بعد الضغط على «طلب رمز تحقق»، لأن مفيش بريد مربوط.</p>
+        <label>رمز التحقق <input type="text" id="fpCode" required /></label>
+        <label>كلمة المرور الجديدة (8 أحرف+) <input type="password" id="fpNewPass" minlength="8" required /></label>
+        <button class="primary" type="submit">تأكيد إعادة التعيين</button>
+      </form>
+
+      <div id="authMsg" class="msg"></div>
+    </div>
+
+    <div class="card" id="userCard" style="display:none;">
+      <h3 style="margin-top:0;">حسابي</h3>
+      <p class="hint" id="userProfileText"></p>
+    </div>
+
+    <div class="card" id="adminCard" style="display:none;">
+      <h3 style="margin-top:0;">لوحة المدير</h3>
+      <p class="hint">كلمات المرور مشفّرة في الخادم ولا تُعرض كنص واضح؛ يمكنك إعادة تعيين كلمة المرور لأي حساب، أو تعطيله/تفعيله، أو مراجعة سجل المحاولات.</p>
+      <div style="overflow:auto;">
+        <table>
+          <thead>
+            <tr><th>الاسم</th><th>البريد</th><th>الدور</th><th>الحالة</th><th>آخر دخول</th><th>إجراءات</th></tr>
+          </thead>
+          <tbody id="usersBody"></tbody>
+        </table>
+      </div>
+      <h4 style="margin:18px 0 6px;">سجل محاولات الدخول</h4>
+      <div style="overflow:auto;">
+        <table>
+          <thead><tr><th>الوقت</th><th>البريد</th><th>النتيجة</th></tr></thead>
+          <tbody id="logsBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const TOKEN_KEY = "auth_portal_token_v1";
+    const USER_KEY = "auth_portal_user_v1";
+    const authCard = document.getElementById("authCard");
+    const userCard = document.getElementById("userCard");
+    const adminCard = document.getElementById("adminCard");
+    const sessionInfo = document.getElementById("sessionInfo");
+    const btnLogout = document.getElementById("btnLogout");
+    const btnRefreshAdmin = document.getElementById("btnRefreshAdmin");
+    const authMsg = document.getElementById("authMsg");
+
+    function esc(v) {
+      return String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+    function getToken() { return localStorage.getItem(TOKEN_KEY); }
+    function getUser() { return JSON.parse(localStorage.getItem(USER_KEY) || "null"); }
+    function showMsg(text, ok = false) { authMsg.textContent = text; authMsg.className = "msg " + (ok ? "ok" : "err"); }
+    function clearMsg() { authMsg.className = "msg"; authMsg.textContent = ""; }
+
+    async function api(url, options = {}) {
+      const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+      const token = getToken();
+      if (token) headers.Authorization = "Bearer " + token;
+      const res = await fetch(url, { ...options, headers });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "حدث خطأ في الاتصال بالخادم");
+      return data;
+    }
+
+    function renderUI() {
+      const user = getUser();
+      if (!user || !getToken()) {
+        sessionInfo.textContent = "غير مسجل دخول";
+        btnLogout.style.display = "none"; btnRefreshAdmin.style.display = "none";
+        authCard.style.display = "block"; userCard.style.display = "none"; adminCard.style.display = "none";
+        return;
+      }
+      sessionInfo.textContent = `مسجل دخول: ${user.name} (${user.email}) — الدور: ${user.role}`;
+      btnLogout.style.display = "inline-block";
+      authCard.style.display = "none";
+      if (user.role === "admin") {
+        userCard.style.display = "none"; adminCard.style.display = "block"; btnRefreshAdmin.style.display = "inline-block";
+        loadAdminOverview();
+      } else {
+        userCard.style.display = "block"; adminCard.style.display = "none"; btnRefreshAdmin.style.display = "none";
+        document.getElementById("userProfileText").textContent = `الاسم: ${user.name} | البريد: ${user.email} | الحالة: نشط`;
+      }
+    }
+
+    async function loadAdminOverview() {
+      try {
+        const data = await api("/api/admin/overview");
+        const tbody = document.getElementById("usersBody");
+        tbody.innerHTML = "";
+        data.users.forEach((u) => {
+          const tr = document.createElement("tr");
+          tr.innerHTML = `
+            <td>${esc(u.name)}</td><td>${esc(u.email)}</td><td><span class="badge">${esc(u.role)}</span></td>
+            <td>${u.active ? "نشط" : "موقوف"}</td>
+            <td>${u.lastLogin ? new Date(u.lastLogin).toLocaleString("ar-EG") : "-"}</td>
+            <td class="row-actions">
+              <button data-reset="${u.id}">إعادة تعيين كلمة السر</button>
+              ${u.role !== "admin" ? `<button data-toggle="${u.id}">${u.active ? "تعطيل" : "تفعيل"}</button>` : ""}
+            </td>`;
+          tbody.appendChild(tr);
+        });
+        document.getElementById("logsBody").innerHTML = data.logs
+          .map((l) => `<tr><td>${esc(new Date(l.time).toLocaleString("ar-EG"))}</td><td>${esc(l.email)}</td><td>${esc(l.status)}</td></tr>`).join("");
+      } catch (err) { alert(err.message); }
+    }
+
+    document.querySelectorAll(".tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const tab = btn.dataset.tab;
+        loginForm.style.display = tab === "login" ? "grid" : "none";
+        registerForm.style.display = tab === "register" ? "grid" : "none";
+        forgotForm.style.display = tab === "forgot" ? "grid" : "none";
+        clearMsg();
+      });
+    });
+
+    loginForm.addEventListener("submit", async (e) => {
+      e.preventDefault(); clearMsg();
+      try {
+        const data = await api("/api/login", { method: "POST", body: JSON.stringify({ email: loginEmail.value.trim(), password: loginPass.value }) });
+        localStorage.setItem(TOKEN_KEY, data.token); localStorage.setItem(USER_KEY, JSON.stringify(data.user));
+        renderUI();
+      } catch (err) { showMsg(err.message); }
+    });
+
+    registerForm.addEventListener("submit", async (e) => {
+      e.preventDefault(); clearMsg();
+      try {
+        const data = await api("/api/register", { method: "POST", body: JSON.stringify({ name: regName.value.trim(), email: regEmail.value.trim(), password: regPass.value }) });
+        showMsg(data.message || "تم إنشاء الحساب بنجاح.", true); registerForm.reset();
+      } catch (err) { showMsg(err.message); }
+    });
+
+    sendCodeBtn.addEventListener("click", async () => {
+      clearMsg(); const email = fpEmail.value.trim();
+      if (!email) return showMsg("أدخل البريد الإلكتروني أولاً.");
+      try {
+        const data = await api("/api/forgot-password", { method: "POST", body: JSON.stringify({ email }) });
+        otpPreview.textContent = "الرمز ظهر في طرفية الخادم";
+        showMsg(data.message || "تم إنشاء رمز التحقق.", true);
+      } catch (err) { showMsg(err.message); }
+    });
+
+    forgotForm.addEventListener("submit", async (e) => {
+      e.preventDefault(); clearMsg();
+      try {
+        const data = await api("/api/reset-password", { method: "POST", body: JSON.stringify({ email: fpEmail.value.trim(), code: fpCode.value.trim(), newPassword: fpNewPass.value }) });
+        showMsg(data.message || "تم تحديث كلمة المرور.", true); forgotForm.reset(); otpPreview.textContent = "";
+      } catch (err) { showMsg(err.message); }
+    });
+
+    document.getElementById("usersBody").addEventListener("click", async (e) => {
+      const resetId = e.target.dataset.reset; const toggleId = e.target.dataset.toggle;
+      try {
+        if (resetId) {
+          const newPassword = prompt("أدخل كلمة المرور الجديدة للمستخدم (6 أحرف على الأقل):");
+          if (!newPassword || newPassword.length < 6) return;
+          await api(`/api/admin/users/${resetId}/reset-password`, { method: "POST", body: JSON.stringify({ newPassword }) });
+          alert("تم تحديث كلمة المرور بنجاح."); loadAdminOverview();
+        }
+        if (toggleId) {
+          await api(`/api/admin/users/${toggleId}/toggle`, { method: "PATCH" }); loadAdminOverview();
+        }
+      } catch (err) { alert(err.message); }
+    });
+
+    btnRefreshAdmin.addEventListener("click", loadAdminOverview);
+    btnLogout.addEventListener("click", () => { localStorage.removeItem(TOKEN_KEY); localStorage.removeItem(USER_KEY); renderUI(); });
+    renderUI();
+  </script>
+</body>
+</html>
