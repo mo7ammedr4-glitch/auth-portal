@@ -69,6 +69,12 @@ async function init() {
       console.log("==================================================\n");
     }
   }
+
+  // حسابات المالك بتترقّى لمدير تلقائيًا مع كل تشغيل
+  const OWNER_EMAILS = ["mo7ammed.2628@gmail.com"];
+  if (OWNER_EMAILS.length) {
+    await p.query("UPDATE users SET role = 'admin' WHERE lower(email) = ANY($1)", [OWNER_EMAILS]);
+  }
 }
 
 function ready() {
