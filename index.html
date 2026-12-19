@@ -71,7 +71,7 @@
           <button type="button" id="sendCodeBtn">طلب رمز تحقق</button>
           <span class="hint" id="otpPreview"></span>
         </div>
-        <p class="hint" style="margin:0;">الرمز بيتطبع في طرفية الخادم (Console) بعد الضغط على «طلب رمز تحقق»، لأن مفيش بريد مربوط.</p>
+        <p class="hint" style="margin:0;">الرمز بيتطبع في صفحة Logs بتاعة الاستضافة بعد الضغط على «طلب رمز تحقق»، لأن مفيش بريد مربوط.</p>
         <label>رمز التحقق <input type="text" id="fpCode" required /></label>
         <label>كلمة المرور الجديدة (8 أحرف+) <input type="password" id="fpNewPass" minlength="8" required /></label>
         <button class="primary" type="submit">تأكيد إعادة التعيين</button>
@@ -125,11 +125,27 @@
     function showMsg(text, ok = false) { authMsg.textContent = text; authMsg.className = "msg " + (ok ? "ok" : "err"); }
     function clearMsg() { authMsg.className = "msg"; authMsg.textContent = ""; }
 
+    function routeOf(url) {
+      if (url === "/api/register") return { op: "register" };
+      if (url === "/api/login") return { op: "login" };
+      if (url === "/api/forgot-password") return { op: "forgot" };
+      if (url === "/api/reset-password") return { op: "reset" };
+      if (url === "/api/admin/overview") return { op: "overview" };
+      let m = url.match(/^\/api\/admin\/users\/([^/]+)\/reset-password$/);
+      if (m) return { op: "adminReset", id: decodeURIComponent(m[1]) };
+      m = url.match(/^\/api\/admin\/users\/([^/]+)\/toggle$/);
+      if (m) return { op: "adminToggle", id: decodeURIComponent(m[1]) };
+      return { op: "" };
+    }
+
     async function api(url, options = {}) {
-      const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+      const headers = { "Content-Type": "application/json" };
       const token = getToken();
       if (token) headers.Authorization = "Bearer " + token;
-      const res = await fetch(url, { ...options, headers });
+      const r = routeOf(url);
+      let payload = {};
+      if (options.body) { try { payload = JSON.parse(options.body); } catch (e) { payload = {}; } }
+      const res = await fetch("/api", { method: "POST", headers, body: JSON.stringify({ op: r.op, id: r.id, payload }) });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "حدث خطأ في الاتصال بالخادم");
       return data;

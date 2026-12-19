@@ -1,353 +1,193 @@
-require("dotenv").config();
 const express = require("express");
-const fs = require("fs");
-const path = require("path");
 const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
+const { getPool, ready } = require("./db");
+
+const MIN_PASS = 8;
+const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(48).toString("hex");
+if (!process.env.JWT_SECRET) console.warn("[auth] JWT_SECRET مش متحدد — السر هيتغير مع كل تشغيل والجلسات هتبوظ.");
 
 const app = express();
 app.disable("x-powered-by");
-
-const PORT = process.env.PORT || 3000;
-const ENV_PATH = path.join(__dirname, ".env");
-const DB_PATH = path.join(__dirname, "db.json");
-const MIN_PASS = 8;
-
-/* ---------- secret ---------- */
-function getJwtSecret() {
-  let secret = process.env.JWT_SECRET;
-  const weak = !secret || secret === "change_this_secret_in_prod" || secret.length < 32;
-  if (!weak) return secret;
-
-  secret = crypto.randomBytes(48).toString("hex");
-  try {
-    let content = fs.existsSync(ENV_PATH) ? fs.readFileSync(ENV_PATH, "utf8") : "";
-    if (/^JWT_SECRET=.*$/m.test(content)) {
-      content = content.replace(/^JWT_SECRET=.*$/m, "JWT_SECRET=" + secret);
-    } else {
-      if (content && !content.endsWith("\n")) content += "\n";
-      content += "JWT_SECRET=" + secret + "\n";
-    }
-    fs.writeFileSync(ENV_PATH, content);
-    console.log("[auth] تم توليد JWT_SECRET قوي وحفظه في .env");
-  } catch (e) {
-    console.warn("[auth] تعذّر حفظ JWT_SECRET في .env، سيُستخدم سر مؤقت لهذه الجلسة فقط.");
-  }
-  return secret;
-}
-const JWT_SECRET = getJwtSecret();
-
-/* ---------- db ---------- */
-function genPassword(len = 12) {
-  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%";
-  let out = "";
-  for (let i = 0; i < len; i++) out += alphabet[crypto.randomInt(alphabet.length)];
-  return out;
-}
-
-function loadDb() {
-  if (!fs.existsSync(DB_PATH)) {
-    const adminPass = process.env.ADMIN_PASSWORD || genPassword(14);
-    const initial = {
-      users: [
-        {
-          id: crypto.randomUUID(),
-          name: "المدير العام",
-          email: "admin@example.com",
-          role: "admin",
-          active: true,
-          lastLogin: null,
-          passHash: bcrypt.hashSync(adminPass, 12)
-        }
-      ],
-      logs: [],
-      otps: {}
-    };
-    fs.writeFileSync(DB_PATH, JSON.stringify(initial, null, 2));
-    if (!process.env.ADMIN_PASSWORD) {
-      console.log("\n==================================================");
-      console.log(" كلمة مرور المدير التي تم إنشاؤها: " + adminPass);
-      console.log(" سجّلها الآن وغيّرها بعد أول دخول.");
-      console.log(" (لتغييرها لاحقاً: node reset-admin.js \"كلمة المرور الجديدة\")");
-      console.log("==================================================\n");
-    }
-    return initial;
-  }
-  return JSON.parse(fs.readFileSync(DB_PATH, "utf8"));
-}
-
-function saveDb(db) {
-  const tmp = DB_PATH + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(db, null, 2));
-  fs.renameSync(tmp, DB_PATH);
-}
-
-function normEmail(email) {
-  return String(email || "").trim().toLowerCase();
-}
-
-function validEmail(email) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email);
-}
-
-function addLog(db, email, status) {
-  db.logs.unshift({ time: new Date().toISOString(), email, status });
-  db.logs = db.logs.slice(0, 200);
-}
-
-/* ---------- rate limiting ---------- */
-function makeLimiter({ windowMs, max, keyFn }) {
-  const hits = new Map();
-  const timer = setInterval(() => {
-    const now = Date.now();
-    for (const [k, v] of hits) if (now - v.start > windowMs) hits.delete(k);
-  }, 60 * 1000);
-  if (timer.unref) timer.unref();
-
-  return function (req, res, next) {
-    const key = keyFn ? keyFn(req) : req.ip;
-    const now = Date.now();
-    let rec = hits.get(key);
-    if (!rec || now - rec.start > windowMs) {
-      rec = { start: now, count: 0 };
-      hits.set(key, rec);
-    }
-    rec.count++;
-    if (rec.count > max) {
-      const waitMin = Math.ceil((windowMs - (now - rec.start)) / 60000);
-      return res
-        .status(429)
-        .json({ error: "محاولات كثيرة. حاول تاني بعد " + waitMin + " دقيقة." });
-    }
-    next();
-  };
-}
-
-const loginLimiter = makeLimiter({
-  windowMs: 15 * 60 * 1000,
-  max: 10,
-  keyFn: (req) => req.ip + "|" + normEmail(req.body && req.body.email)
-});
-
-const registerLimiter = makeLimiter({ windowMs: 60 * 60 * 1000, max: 10 });
-
-const forgotLimiter = makeLimiter({
-  windowMs: 15 * 60 * 1000,
-  max: 3,
-  keyFn: (req) => normEmail(req.body && req.body.email) || req.ip
-});
-
-const resetLimiter = makeLimiter({
-  windowMs: 15 * 60 * 1000,
-  max: 10,
-  keyFn: (req) => normEmail(req.body && req.body.email) || req.ip
-});
-
-/* ---------- middleware ---------- */
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "no-referrer");
-  res.setHeader("Permissions-Policy", "geolocation=(), microphone=(), camera=()");
   next();
 });
-
-if (process.env.CORS_ORIGIN) {
-  const origins = process.env.CORS_ORIGIN.split(",").map((s) => s.trim()).filter(Boolean);
-  app.use(require("cors")({ origin: origins }));
-}
-
 app.use(express.json({ limit: "32kb" }));
-app.get("/", (req, res) => res.sendFile(path.join(__dirname, "index.html")));
 
-function authRequired(req, res, next) {
-  const header = req.headers.authorization || "";
-  const token = header.startsWith("Bearer ") ? header.slice(7) : null;
-  if (!token) return res.status(401).json({ error: "غير مصرح" });
-  try {
-    req.user = jwt.verify(token, JWT_SECRET);
+const norm = (e) => String(e || "").trim().toLowerCase();
+const validEmail = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e);
+
+function makeLimiter({ windowMs, max, keyFn }) {
+  const hits = new Map();
+  return (req, res, next) => {
+    const key = keyFn ? keyFn(req) : req.ip;
+    const now = Date.now();
+    let rec = hits.get(key);
+    if (!rec || now - rec.start > windowMs) { rec = { start: now, count: 0 }; hits.set(key, rec); }
+    rec.count++;
+    if (rec.count > max) return res.status(429).json({ error: "محاولات كثيرة. حاول تاني بعد شوية." });
     next();
-  } catch {
-    res.status(401).json({ error: "الجلسة منتهية" });
-  }
-}
-
-function adminOnly(req, res, next) {
-  if (req.user.role !== "admin") return res.status(403).json({ error: "للمدير فقط" });
-  next();
-}
-
-/* ---------- routes ---------- */
-app.post("/api/register", registerLimiter, (req, res) => {
-  const name = String(req.body.name || "").trim().slice(0, 80);
-  const email = normEmail(req.body.email);
-  const password = String(req.body.password || "");
-
-  if (!name || !validEmail(email) || password.length < MIN_PASS) {
-    return res
-      .status(400)
-      .json({ error: "بيانات غير مكتملة أو كلمة المرور أقل من " + MIN_PASS + " أحرف" });
-  }
-
-  const db = loadDb();
-  if (db.users.some((u) => u.email === email)) {
-    return res.status(409).json({ error: "البريد الإلكتروني مسجل مسبقاً" });
-  }
-
-  db.users.push({
-    id: crypto.randomUUID(),
-    name,
-    email,
-    role: "user",
-    active: true,
-    lastLogin: null,
-    passHash: bcrypt.hashSync(password, 12)
-  });
-  addLog(db, email, "REGISTER_OK");
-  saveDb(db);
-
-  res.status(201).json({ message: "تم إنشاء الحساب بنجاح" });
-});
-
-app.post("/api/login", loginLimiter, (req, res) => {
-  const email = normEmail(req.body.email);
-  const password = String(req.body.password || "");
-
-  const db = loadDb();
-  const user = db.users.find((u) => u.email === email);
-
-  if (!user || !bcrypt.compareSync(password, user.passHash)) {
-    addLog(db, email, "LOGIN_FAIL");
-    saveDb(db);
-    return res.status(401).json({ error: "البريد الإلكتروني أو كلمة المرور غير صحيحة" });
-  }
-
-  if (!user.active) {
-    addLog(db, email, "LOGIN_BLOCKED");
-    saveDb(db);
-    return res.status(403).json({ error: "الحساب موقوف" });
-  }
-
-  user.lastLogin = new Date().toISOString();
-  addLog(db, email, "LOGIN_OK");
-  saveDb(db);
-
-  const token = jwt.sign(
-    { id: user.id, email: user.email, role: user.role, name: user.name },
-    JWT_SECRET,
-    { expiresIn: "7d" }
-  );
-
-  res.json({ token, user: { id: user.id, name: user.name, email: user.email, role: user.role } });
-});
-
-/* لا يوجد مزوّد بريد مربوط، فالرمز يُطبع في طرفية الخادم فقط ولا يُعاد في الرد أبداً */
-app.post("/api/forgot-password", forgotLimiter, (req, res) => {
-  const email = normEmail(req.body.email);
-  const generic = {
-    message: "لو الحساب موجود، اتولّد رمز تحقق. الرمز بيظهر في طرفية الخادم (Console)."
   };
+}
 
-  if (!validEmail(email)) return res.json(generic);
+function fail(res, code, msg) { return res.status(code).json({ error: msg }); }
 
-  const db = loadDb();
-  const user = db.users.find((u) => u.email === email);
-  if (!user) return res.json(generic);
+function getUser(req) {
+  const h = req.headers.authorization || "";
+  const t = h.startsWith("Bearer ") ? h.slice(7) : null;
+  if (!t) return null;
+  try { return jwt.verify(t, JWT_SECRET); } catch { return null; }
+}
 
-  const code = String(crypto.randomInt(100000, 1000000));
-  db.otps[email] = { code, expiresAt: Date.now() + 10 * 60 * 1000, attempts: 0 };
-  addLog(db, email, "RESET_CODE_ISSUED");
-  saveDb(db);
+const OPS = {
+  async register(req, res, p) {
+    const name = String(p.name || "").trim().slice(0, 80);
+    const email = norm(p.email);
+    const password = String(p.password || "");
+    if (!name || !validEmail(email) || password.length < MIN_PASS)
+      return fail(res, 400, "بيانات غير مكتملة أو كلمة المرور أقل من " + MIN_PASS + " أحرف");
 
-  console.log("\n------------------------------------------");
-  console.log(" رمز استعادة كلمة المرور لـ " + email + ": " + code);
-  console.log(" صالح 10 دقايق.");
-  console.log("------------------------------------------\n");
+    const db = getPool();
+    const exists = await db.query("SELECT 1 FROM users WHERE email = $1", [email]);
+    if (exists.rowCount) return fail(res, 409, "البريد الإلكتروني مسجل مسبقاً");
+    try {
+      await db.query(
+        "INSERT INTO users (id,name,email,role,active,pass_hash) VALUES ($1,$2,$3,'user',true,$4)",
+        [crypto.randomUUID(), name, email, bcrypt.hashSync(password, 12)]
+      );
+    } catch (err) {
+      if (err && err.code === "23505") return fail(res, 409, "البريد الإلكتروني مسجل مسبقاً");
+      throw err;
+    }
+    await db.query("INSERT INTO login_logs (email,status) VALUES ($1,'REGISTER_OK')", [email]);
+    res.status(201).json({ message: "تم إنشاء الحساب بنجاح" });
+  },
 
-  res.json(generic);
-});
+  async login(req, res, p) {
+    const email = norm(p.email);
+    const password = String(p.password || "");
+    const db = getPool();
+    const { rows } = await db.query("SELECT * FROM users WHERE email = $1", [email]);
+    const u = rows[0];
+    if (!u || !bcrypt.compareSync(password, u.pass_hash)) {
+      await db.query("INSERT INTO login_logs (email,status) VALUES ($1,'LOGIN_FAIL')", [email]);
+      return fail(res, 401, "البريد الإلكتروني أو كلمة المرور غير صحيحة");
+    }
+    if (!u.active) {
+      await db.query("INSERT INTO login_logs (email,status) VALUES ($1,'LOGIN_BLOCKED')", [email]);
+      return fail(res, 403, "الحساب موقوف");
+    }
+    await db.query("UPDATE users SET last_login = now() WHERE id = $1", [u.id]);
+    await db.query("INSERT INTO login_logs (email,status) VALUES ($1,'LOGIN_OK')", [email]);
+    const token = jwt.sign({ id: u.id, email: u.email, role: u.role, name: u.name }, JWT_SECRET, { expiresIn: "7d" });
+    res.json({ token, user: { id: u.id, name: u.name, email: u.email, role: u.role } });
+  },
 
-app.post("/api/reset-password", resetLimiter, (req, res) => {
-  const email = normEmail(req.body.email);
-  const code = String(req.body.code || "").trim();
-  const newPassword = String(req.body.newPassword || "");
+  async forgot(req, res, p) {
+    const email = norm(p.email);
+    const generic = { message: "لو الحساب موجود، اتولّد رمز تحقق. الرمز بيظهر في صفحة Logs." };
+    if (!validEmail(email)) return res.json(generic);
+    const db = getPool();
+    const { rowCount } = await db.query("SELECT 1 FROM users WHERE email = $1", [email]);
+    if (!rowCount) return res.json(generic);
+    const code = String(crypto.randomInt(100000, 1000000));
+    await db.query("DELETE FROM otps WHERE email = $1", [email]);
+    await db.query("INSERT INTO otps (email,code,expires_at,attempts) VALUES ($1,$2,$3,0)", [email, code, Date.now() + 10 * 60 * 1000]);
+    console.log("RESET CODE for " + email + ": " + code);
+    res.json(generic);
+  },
 
-  if (newPassword.length < MIN_PASS) {
-    return res.status(400).json({ error: "كلمة المرور يجب أن تكون " + MIN_PASS + " أحرف على الأقل" });
+  async reset(req, res, p) {
+    const email = norm(p.email);
+    const code = String(p.code || "").trim();
+    const newPassword = String(p.newPassword || "");
+    if (newPassword.length < MIN_PASS) return fail(res, 400, "كلمة المرور يجب أن تكون " + MIN_PASS + " أحرف على الأقل");
+    const db = getPool();
+    const { rows } = await db.query("SELECT * FROM otps WHERE email = $1", [email]);
+    const otp = rows[0];
+    if (!otp || Date.now() > Number(otp.expires_at)) return fail(res, 400, "رمز التحقق غير صحيح أو منتهي");
+    if (otp.attempts >= 5) {
+      await db.query("DELETE FROM otps WHERE email = $1", [email]);
+      return fail(res, 400, "محاولات كثيرة على الرمز. اطلب رمز جديد.");
+    }
+    if (otp.code !== code) {
+      await db.query("UPDATE otps SET attempts = attempts + 1 WHERE email = $1", [email]);
+      return fail(res, 400, "رمز التحقق غير صحيح أو منتهي");
+    }
+    const upd = await db.query("UPDATE users SET pass_hash = $1 WHERE email = $2", [bcrypt.hashSync(newPassword, 12), email]);
+    await db.query("DELETE FROM otps WHERE email = $1", [email]);
+    if (!upd.rowCount) return fail(res, 400, "رمز التحقق غير صحيح أو منتهي");
+    await db.query("INSERT INTO login_logs (email,status) VALUES ($1,'PASSWORD_RESET_OK')", [email]);
+    res.json({ message: "تم تحديث كلمة المرور بنجاح" });
+  },
+
+  async overview(req, res) {
+    const db = getPool();
+    const users = (await db.query("SELECT id,name,email,role,active,last_login,created_at FROM users ORDER BY created_at")).rows;
+    const logs = (await db.query("SELECT ts,email,status FROM login_logs ORDER BY ts DESC LIMIT 50")).rows;
+    res.json({
+      users: users.map((u) => ({ id: u.id, name: u.name, email: u.email, role: u.role, active: u.active, lastLogin: u.last_login })),
+      logs: logs.map((l) => ({ time: l.ts, email: l.email, status: l.status }))
+    });
+  },
+
+  async adminReset(req, res, p, id) {
+    const np = String(p.newPassword || "");
+    if (np.length < MIN_PASS) return fail(res, 400, "كلمة المرور قصيرة (الحد " + MIN_PASS + ")");
+    const db = getPool();
+    const { rows } = await db.query("UPDATE users SET pass_hash = $1 WHERE id = $2 RETURNING email", [bcrypt.hashSync(np, 12), id]);
+    if (!rows[0]) return fail(res, 404, "المستخدم غير موجود");
+    await db.query("INSERT INTO login_logs (email,status) VALUES ($1,'ADMIN_RESET_PASSWORD')", [rows[0].email]);
+    res.json({ message: "تم تعيين كلمة المرور الجديدة" });
+  },
+
+  async adminToggle(req, res, p, id) {
+    const db = getPool();
+    const { rows } = await db.query("SELECT id,email,role,active FROM users WHERE id = $1", [id]);
+    const u = rows[0];
+    if (!u) return fail(res, 404, "المستخدم غير موجود");
+    if (u.role === "admin") return fail(res, 400, "لا يمكن تعطيل المدير");
+    const upd = await db.query("UPDATE users SET active = NOT active WHERE id = $1 RETURNING active", [u.id]);
+    await db.query("INSERT INTO login_logs (email,status) VALUES ($1,$2)", [u.email, upd.rows[0].active ? "ADMIN_ENABLE" : "ADMIN_DISABLE"]);
+    res.json({ active: upd.rows[0].active });
   }
+};
 
-  const db = loadDb();
-  const otp = db.otps[email];
-  if (!otp || Date.now() > otp.expiresAt) {
-    return res.status(400).json({ error: "رمز التحقق غير صحيح أو منتهي" });
+const ADMIN_OPS = new Set(["overview", "adminReset", "adminToggle"]);
+
+const loginLimiter = makeLimiter({ windowMs: 15 * 60e3, max: 10, keyFn: (r) => r.ip + "|" + norm(r.body && r.body.payload && r.body.payload.email) });
+const registerLimiter = makeLimiter({ windowMs: 60 * 60e3, max: 10 });
+const forgotLimiter = makeLimiter({ windowMs: 15 * 60e3, max: 3, keyFn: (r) => norm(r.body && r.body.payload && r.body.payload.email) || r.ip });
+const resetLimiter = makeLimiter({ windowMs: 15 * 60e3, max: 10, keyFn: (r) => norm(r.body && r.body.payload && r.body.payload.email) || r.ip });
+
+app.post("/api", async (req, res) => {
+  const op = String((req.body && req.body.op) || "");
+  const payload = (req.body && req.body.payload) || {};
+  const id = (req.body && req.body.id) || "";
+  const fn = OPS[op];
+  if (!fn) return fail(res, 404, "غير موجود");
+
+  try {
+    await ready();
+    if (ADMIN_OPS.has(op)) {
+      const user = getUser(req);
+      if (!user) return fail(res, 401, "غير مصرح");
+      if (user.role !== "admin") return fail(res, 403, "للمدير فقط");
+      return await fn(req, res, payload, id);
+    }
+    const limiter = op === "login" ? loginLimiter : op === "register" ? registerLimiter : op === "forgot" ? forgotLimiter : op === "reset" ? resetLimiter : null;
+    if (limiter) return limiter(req, res, () => fn(req, res, payload, id));
+    return await fn(req, res, payload, id);
+  } catch (e) {
+    console.error(e);
+    fail(res, 500, "خطأ في الخادم");
   }
-  if (otp.attempts >= 5) {
-    delete db.otps[email];
-    saveDb(db);
-    return res.status(400).json({ error: "محاولات كثيرة على الرمز. اطلب رمز جديد." });
-  }
-  if (otp.code !== code) {
-    otp.attempts = (otp.attempts || 0) + 1;
-    saveDb(db);
-    return res.status(400).json({ error: "رمز التحقق غير صحيح أو منتهي" });
-  }
-
-  const user = db.users.find((u) => u.email === email);
-  if (!user) {
-    delete db.otps[email];
-    saveDb(db);
-    return res.status(400).json({ error: "رمز التحقق غير صحيح أو منتهي" });
-  }
-
-  user.passHash = bcrypt.hashSync(newPassword, 12);
-  delete db.otps[email];
-  addLog(db, email, "PASSWORD_RESET_OK");
-  saveDb(db);
-
-  res.json({ message: "تم تحديث كلمة المرور بنجاح" });
 });
 
-app.get("/api/admin/overview", authRequired, adminOnly, (req, res) => {
-  const db = loadDb();
-  const users = db.users.map(({ passHash, ...safe }) => safe);
-  res.json({ users, logs: db.logs.slice(0, 50) });
-});
+app.get("/api/health", (req, res) => res.json({ ok: true }));
 
-app.post("/api/admin/users/:id/reset-password", authRequired, adminOnly, (req, res) => {
-  const newPassword = String(req.body.newPassword || "");
-  if (newPassword.length < MIN_PASS) {
-    return res.status(400).json({ error: "كلمة المرور قصيرة (الحد " + MIN_PASS + ")" });
-  }
-  const db = loadDb();
-  const user = db.users.find((u) => u.id === req.params.id);
-  if (!user) return res.status(404).json({ error: "المستخدم غير موجود" });
-
-  user.passHash = bcrypt.hashSync(newPassword, 12);
-  addLog(db, user.email, "ADMIN_RESET_PASSWORD");
-  saveDb(db);
-  res.json({ message: "تم تعيين كلمة المرور الجديدة" });
-});
-
-app.patch("/api/admin/users/:id/toggle", authRequired, adminOnly, (req, res) => {
-  const db = loadDb();
-  const user = db.users.find((u) => u.id === req.params.id);
-  if (!user) return res.status(404).json({ error: "المستخدم غير موجود" });
-  if (user.role === "admin") return res.status(400).json({ error: "لا يمكن تعطيل المدير" });
-
-  user.active = !user.active;
-  addLog(db, user.email, user.active ? "ADMIN_ENABLE" : "ADMIN_DISABLE");
-  saveDb(db);
-  res.json({ active: user.active });
-});
-
-app.use((err, req, res, next) => {
-  console.error(err);
-  res.status(500).json({ error: "خطأ في الخادم" });
-});
-
-loadDb(); // يهيّئ قاعدة البيانات وأول حساب مدير عند أول تشغيل
-
-app.listen(PORT, () => {
-  console.log("Server running on http://localhost:" + PORT);
-});
+module.exports = app;
