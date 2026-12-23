@@ -71,7 +71,7 @@
           <button type="button" id="sendCodeBtn">طلب رمز تحقق</button>
           <span class="hint" id="otpPreview"></span>
         </div>
-        <p class="hint" style="margin:0;">الرمز بيتطبع في صفحة Logs بتاعة الاستضافة بعد الضغط على «طلب رمز تحقق»، لأن مفيش بريد مربوط.</p>
+        <p class="hint" style="margin:0;">الكود بيتبعت على بريد الحساب بعد الضغط على «طلب رمز تحقق». بص في الـSpam كمان لو مش لاقيه.</p>
         <label>رمز التحقق <input type="text" id="fpCode" required /></label>
         <label>كلمة المرور الجديدة (8 أحرف+) <input type="password" id="fpNewPass" minlength="8" required /></label>
         <button class="primary" type="submit">تأكيد إعادة التعيين</button>
@@ -269,7 +269,7 @@
       if (!email) return showMsg("أدخل البريد الإلكتروني أولاً.");
       try {
         const data = await api("/api/forgot-password", { method: "POST", body: JSON.stringify({ email }) });
-        otpPreview.textContent = "الرمز ظهر في طرفية الخادم";
+        otpPreview.textContent = "الكود اتبعت على بريد الحساب";
         showMsg(data.message || "تم إنشاء رمز التحقق.", true);
       } catch (err) { showMsg(err.message); }
     });

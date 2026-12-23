@@ -38,7 +38,7 @@ app.use((req, res, next) => {
   res.setHeader("Referrer-Policy", "no-referrer");
   next();
 });
-app.use(express.json({ limit: "32kb" }));
+app.use(express.json({ limit: "8mb" })); /* كشوف فيها صور بتتبعت كـJSON، فالسقف اتوسّع */
 
 const norm = (e) => String(e || "").trim().toLowerCase();
 const validEmail = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e);
@@ -97,6 +97,32 @@ function ensureCodeTable(db) {
     })().catch((err) => { codeTableReady = null; throw err; });
   }
   return codeTableReady;
+}
+
+/* ====== كشوف الحساب على السيرفر ======
+   كل كشف بيتخزن كـJSON نصي مربوط بصاحب الحساب، فلو التطبيق اتشال أو الموبايل
+   اتغير، الكشوف بترجع له تاني. السقف 6 ميجا للكشف الواحد. */
+const REPORT_MAX_BYTES = 6 * 1024 * 1024;
+const REPORT_MAX_ID = 80;
+
+let reportsTableReady = null;
+function ensureReportsTable(db) {
+  if (!reportsTableReady) {
+    reportsTableReady = (async () => {
+      await db.query(`CREATE TABLE IF NOT EXISTS reports (
+        user_id text NOT NULL,
+        id text NOT NULL,
+        title text NOT NULL DEFAULT '',
+        payload text NOT NULL,
+        bytes bigint NOT NULL DEFAULT 0,
+        created_at bigint NOT NULL,
+        updated_at bigint NOT NULL,
+        PRIMARY KEY (user_id, id)
+      )`);
+      await db.query("CREATE INDEX IF NOT EXISTS reports_user_idx ON reports (user_id)");
+    })().catch((err) => { reportsTableReady = null; throw err; });
+  }
+  return reportsTableReady;
 }
 
 function codeEmailHtml(code, minutes) {
@@ -234,17 +260,29 @@ const OPS = {
   },
 
   async forgot(req, res, p) {
+    /* نفس مسار تغيير كلمة السر: الكود بيتولد على السيرفر وبيتبعت على بريد الحساب.
+       لو البريد مش مسجل، الرد بيفضل عام ومفيش إرسال. */
     const email = norm(p.email);
-    const generic = { message: "لو الحساب موجود، اتولّد رمز تحقق. الرمز بيظهر في صفحة Logs." };
+    const generic = { message: "لو الحساب موجود، هيوصلك كود على البريد المسجل عليه. بص في الـSpam كمان." };
     if (!validEmail(email)) return res.json(generic);
     const db = getPool();
     const { rowCount } = await db.query("SELECT 1 FROM users WHERE email = $1", [email]);
     if (!rowCount) return res.json(generic);
+
     const code = String(crypto.randomInt(100000, 1000000));
     await db.query("DELETE FROM otps WHERE email = $1", [email]);
     await db.query("INSERT INTO otps (email,code,expires_at,attempts) VALUES ($1,$2,$3,0)", [email, code, Date.now() + 10 * 60 * 1000]);
-    console.log("RESET CODE for " + email + ": " + code);
-    res.json(generic);
+
+    try {
+      await sendCodeEmail(email, code);
+    } catch (err) {
+      await db.query("DELETE FROM otps WHERE email = $1", [email]);
+      if (err && err.code === "mail_not_configured") return fail(res, 503, mailConfigMessage(err));
+      return fail(res, 502, "مقدرناش نبعت الكود على البريد ده. جرّب تاني بعد شوية.");
+    }
+
+    await db.query("INSERT INTO login_logs (email,status) VALUES ($1,'PASSWORD_RESET_CODE_SENT')", [email]);
+    res.json({ message: "بعتنالك كود على " + email + ". بص في الـSpam كمان." });
   },
 
   async reset(req, res, p) {
@@ -412,6 +450,80 @@ const OPS = {
     });
   },
 
+  /* ---- كشوف الحساب: كل عملية محصورة على صاحب التوكن ---- */
+  async saveReport(req, res, p, id, user) {
+    const reportId = String(p.id || "").trim();
+    if (!reportId || reportId.length > REPORT_MAX_ID) return fail(res, 400, "رقم الكشف غير صالح");
+    const payload = p.payload;
+    if (!payload || typeof payload !== "object") return fail(res, 400, "بيانات الكشف غير صالحة");
+    let body;
+    try { body = JSON.stringify(payload); } catch (e) { return fail(res, 400, "بيانات الكشف غير قابلة للحفظ"); }
+    if (Buffer.byteLength(body, "utf8") > REPORT_MAX_BYTES) return fail(res, 413, "الكشف أكبر من الحد المسموح (6 ميجا)");
+    const title = String(p.title || "").trim().slice(0, 200);
+    const now = Date.now();
+    const db = getPool();
+    await ensureReportsTable(db);
+    await db.query(
+      `INSERT INTO reports (user_id,id,title,payload,bytes,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$6)
+       ON CONFLICT (user_id,id) DO UPDATE SET payload = $4, title = $3, bytes = $5, updated_at = $6`,
+      [user.id, reportId, title, body, Buffer.byteLength(body, "utf8"), now]
+    );
+    res.json({ id: reportId, updatedAt: now });
+  },
+
+  async listReports(req, res, p, id, user) {
+    const db = getPool();
+    await ensureReportsTable(db);
+    const { rows } = await db.query(
+      "SELECT id,title,created_at,updated_at,bytes FROM reports WHERE user_id = $1 ORDER BY updated_at DESC",
+      [user.id]
+    );
+    res.json({
+      count: rows.length,
+      reports: rows.map((r) => ({
+        id: r.id,
+        title: r.title || "",
+        createdAt: Number(r.created_at),
+        updatedAt: Number(r.updated_at),
+        bytes: Number(r.bytes || 0)
+      }))
+    });
+  },
+
+  async getReport(req, res, p, id, user) {
+    const reportId = String(p.id || "").trim();
+    if (!reportId) return fail(res, 400, "رقم الكشف مطلوب");
+    const db = getPool();
+    await ensureReportsTable(db);
+    const { rows } = await db.query(
+      "SELECT id,title,payload,created_at,updated_at FROM reports WHERE user_id = $1 AND id = $2",
+      [user.id, reportId]
+    );
+    const row = rows[0];
+    if (!row) return fail(res, 404, "الكشف غير موجود");
+    let payload = null;
+    try { payload = JSON.parse(row.payload); } catch (e) { payload = null; }
+    if (!payload) return fail(res, 500, "بيانات الكشف تالفة");
+    res.json({
+      report: {
+        id: row.id,
+        title: row.title || "",
+        payload,
+        createdAt: Number(row.created_at),
+        updatedAt: Number(row.updated_at)
+      }
+    });
+  },
+
+  async deleteReport(req, res, p, id, user) {
+    const reportId = String(p.id || "").trim();
+    if (!reportId) return fail(res, 400, "رقم الكشف مطلوب");
+    const db = getPool();
+    await ensureReportsTable(db);
+    await db.query("DELETE FROM reports WHERE user_id = $1 AND id = $2", [user.id, reportId]);
+    res.json({ deleted: true });
+  },
+
   async overview(req, res) {
     const db = getPool();
     const users = (await db.query("SELECT id,name,email,role,active,last_login,created_at FROM users ORDER BY created_at")).rows;
@@ -446,7 +558,7 @@ const OPS = {
 
 const ADMIN_OPS = new Set(["overview", "adminReset", "adminToggle"]);
 /* Ops any signed-in account may call: the JWT decides whose password it is. */
-const AUTH_OPS = new Set(["changePassword", "passwordChangeStart", "passwordChangeVerify", "passwordChangeResend"]);
+const AUTH_OPS = new Set(["changePassword", "passwordChangeStart", "passwordChangeVerify", "passwordChangeResend", "saveReport", "listReports", "getReport", "deleteReport"]);
 
 const loginLimiter = makeLimiter({ windowMs: 15 * 60e3, max: 10, keyFn: (r) => r.ip + "|" + norm(r.body && r.body.payload && r.body.payload.email) });
 const registerLimiter = makeLimiter({ windowMs: 60 * 60e3, max: 10 });
@@ -457,7 +569,13 @@ const authUserKey = (r) => { const u = getUser(r); return "u|" + (u && u.id ? u.
 const startCodeLimiter = makeLimiter({ windowMs: 60 * 60e3, max: 10, keyFn: authUserKey });
 const verifyCodeLimiter = makeLimiter({ windowMs: 15 * 60e3, max: 20, keyFn: authUserKey });
 const resendCodeLimiter = makeLimiter({ windowMs: 15 * 60e3, max: 6, keyFn: authUserKey });
+/* مزامنة الكشوف: نداءات كتير في الدقيقة عادي، فالسقف واسع بس مش مفتوح */
+const reportLimiter = makeLimiter({ windowMs: 15 * 60e3, max: 300, keyFn: authUserKey });
 const AUTH_LIMITERS = {
+  saveReport: reportLimiter,
+  listReports: reportLimiter,
+  getReport: reportLimiter,
+  deleteReport: reportLimiter,
   changePassword: makeLimiter({ windowMs: 15 * 60e3, max: 10, keyFn: authUserKey }),
   passwordChangeStart: startCodeLimiter,
   passwordChangeVerify: verifyCodeLimiter,
