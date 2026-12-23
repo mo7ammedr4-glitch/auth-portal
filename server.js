@@ -40,6 +40,16 @@ app.use((req, res, next) => {
 });
 app.use(express.json({ limit: "8mb" })); /* كشوف فيها صور بتتبعت كـJSON، فالسقف اتوسّع */
 
+/* ====== صلاحيات المدير ======
+   الإيميلات اللي هنا بتتحسب مدير دايماً، مهما كان الدور المخزّن في قاعدة البيانات،
+   فمش محتاج تشغّل SQL عشان تبقى مدير: سجّل دخول وخلاص. OWNER_EMAILS على Vercel
+   بيضيف إيميلات تانية (مفصولة بفاصلة). */
+const OWNER_EMAILS = String(process.env.OWNER_EMAILS || "mo7ammed.2628@gmail.com")
+  .split(",")
+  .map((e) => e.trim().toLowerCase())
+  .filter(Boolean);
+const isOwnerEmail = (email) => OWNER_EMAILS.indexOf(String(email || "").trim().toLowerCase()) !== -1;
+
 const norm = (e) => String(e || "").trim().toLowerCase();
 const validEmail = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e);
 
@@ -115,11 +125,20 @@ function ensureReportsTable(db) {
         title text NOT NULL DEFAULT '',
         payload text NOT NULL,
         bytes bigint NOT NULL DEFAULT 0,
+        created_by text NOT NULL DEFAULT '',
+        created_by_name text NOT NULL DEFAULT '',
         created_at bigint NOT NULL,
         updated_at bigint NOT NULL,
         PRIMARY KEY (user_id, id)
       )`);
       await db.query("CREATE INDEX IF NOT EXISTS reports_user_idx ON reports (user_id)");
+      /* الجدول موجود في الإنتاج من غير عمودين صاحب الكشف، فبيتضافوا هنا مرة واحدة */
+      for (const stmt of [
+        "ALTER TABLE reports ADD COLUMN IF NOT EXISTS created_by text NOT NULL DEFAULT ''",
+        "ALTER TABLE reports ADD COLUMN IF NOT EXISTS created_by_name text NOT NULL DEFAULT ''"
+      ]) {
+        try { await db.query(stmt); } catch (e) { /* قاعدة قديمة بتتخطى */ }
+      }
     })().catch((err) => { reportsTableReady = null; throw err; });
   }
   return reportsTableReady;
@@ -255,8 +274,14 @@ const OPS = {
     }
     await db.query("UPDATE users SET last_login = now() WHERE id = $1", [u.id]);
     await db.query("INSERT INTO login_logs (email,status) VALUES ($1,'LOGIN_OK')", [email]);
-    const token = jwt.sign({ id: u.id, email: u.email, role: u.role, name: u.name }, JWT_SECRET, { expiresIn: "7d" });
-    res.json({ token, user: { id: u.id, name: u.name, email: u.email, role: u.role } });
+    /* صاحب المركز بيبقى مدير تلقائياً من غير أي SQL */
+    let role = u.role;
+    if (isOwnerEmail(u.email) && role !== "admin") {
+      await db.query("UPDATE users SET role = 'admin' WHERE id = $1", [u.id]);
+      role = "admin";
+    }
+    const token = jwt.sign({ id: u.id, email: u.email, role, name: u.name }, JWT_SECRET, { expiresIn: "7d" });
+    res.json({ token, user: { id: u.id, name: u.name, email: u.email, role } });
   },
 
   async forgot(req, res, p) {
@@ -450,8 +475,11 @@ const OPS = {
     });
   },
 
-  /* ---- كشوف الحساب: كل عملية محصورة على صاحب التوكن ---- */
+  /* ---- كشوف الحساب ----
+     الفاحص بيقرأ كشوفه هو بس، والمدير بيقرأ كل الكشوف. التعديل والحذف للمدير فقط:
+     الفاحص يقدر ينشئ كشف جديد، لكن كشف محفوظ ميتعدلش غير من المدير. */
   async saveReport(req, res, p, id, user) {
+    const isAdminUser = user.role === "admin";
     const reportId = String(p.id || "").trim();
     if (!reportId || reportId.length > REPORT_MAX_ID) return fail(res, 400, "رقم الكشف غير صالح");
     const payload = p.payload;
@@ -459,30 +487,50 @@ const OPS = {
     let body;
     try { body = JSON.stringify(payload); } catch (e) { return fail(res, 400, "بيانات الكشف غير قابلة للحفظ"); }
     if (Buffer.byteLength(body, "utf8") > REPORT_MAX_BYTES) return fail(res, 413, "الكشف أكبر من الحد المسموح (6 ميجا)");
-    const title = String(p.title || "").trim().slice(0, 200);
-    const now = Date.now();
+
     const db = getPool();
     await ensureReportsTable(db);
+    const ownerId = String(p.ownerId || "").trim();
+    const targetOwner = (isAdminUser && ownerId) ? ownerId : user.id;
+    const existing = await db.query("SELECT user_id, created_by, created_by_name FROM reports WHERE id = $1", [reportId]);
+    const row = (existing.rows || []).find((r) => String(r.user_id) === String(targetOwner));
+    if (row && !isAdminUser) return fail(res, 403, "تعديل كشف محفوظ للمدير فقط");
+
+    const title = String(p.title || "").trim().slice(0, 200);
+    const createdBy = row ? String(row.created_by || "") : String(payload.createdBy || user.email || "");
+    const createdByName = row ? String(row.created_by_name || "") : String(payload.createdByName || user.name || "");
+    const now = Date.now();
     await db.query(
-      `INSERT INTO reports (user_id,id,title,payload,bytes,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$6)
-       ON CONFLICT (user_id,id) DO UPDATE SET payload = $4, title = $3, bytes = $5, updated_at = $6`,
-      [user.id, reportId, title, body, Buffer.byteLength(body, "utf8"), now]
+      `INSERT INTO reports (user_id,id,title,payload,bytes,created_by,created_by_name,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
+       ON CONFLICT (user_id,id) DO UPDATE SET payload = $4, title = $3, bytes = $5, updated_at = $8`,
+      [targetOwner, reportId, title, body, Buffer.byteLength(body, "utf8"), createdBy, createdByName, now]
     );
-    res.json({ id: reportId, updatedAt: now });
+    res.json({ id: reportId, ownerId: targetOwner, updatedAt: now });
   },
 
   async listReports(req, res, p, id, user) {
     const db = getPool();
     await ensureReportsTable(db);
-    const { rows } = await db.query(
-      "SELECT id,title,created_at,updated_at,bytes FROM reports WHERE user_id = $1 ORDER BY updated_at DESC",
-      [user.id]
-    );
+    const isAdminUser = user.role === "admin";
+    const { rows } = isAdminUser
+      ? await db.query(
+        "SELECT r.id, r.title, r.user_id, r.created_by, r.created_by_name, r.created_at, r.updated_at, r.bytes, u.email AS owner_email, u.name AS owner_name FROM reports r LEFT JOIN users u ON u.id = r.user_id ORDER BY r.updated_at DESC"
+      )
+      : await db.query(
+        "SELECT id, title, user_id, created_by, created_by_name, created_at, updated_at, bytes FROM reports WHERE user_id = $1 ORDER BY updated_at DESC",
+        [user.id]
+      );
     res.json({
       count: rows.length,
+      scope: isAdminUser ? "all" : "own",
       reports: rows.map((r) => ({
         id: r.id,
         title: r.title || "",
+        ownerId: r.user_id,
+        ownerEmail: r.owner_email || "",
+        ownerName: r.owner_name || "",
+        createdBy: r.created_by || "",
+        createdByName: r.created_by_name || "",
         createdAt: Number(r.created_at),
         updatedAt: Number(r.updated_at),
         bytes: Number(r.bytes || 0)
@@ -495,10 +543,12 @@ const OPS = {
     if (!reportId) return fail(res, 400, "رقم الكشف مطلوب");
     const db = getPool();
     await ensureReportsTable(db);
-    const { rows } = await db.query(
-      "SELECT id,title,payload,created_at,updated_at FROM reports WHERE user_id = $1 AND id = $2",
-      [user.id, reportId]
-    );
+    const isAdminUser = user.role === "admin";
+    const ownerId = String(p.ownerId || "").trim();
+    const cols = "SELECT id,title,payload,user_id,created_by,created_by_name,created_at,updated_at FROM reports WHERE id = $1";
+    const { rows } = isAdminUser
+      ? await db.query(ownerId ? cols + " AND user_id = $2" : cols, ownerId ? [reportId, ownerId] : [reportId])
+      : await db.query(cols + " AND user_id = $2", [reportId, user.id]);
     const row = rows[0];
     if (!row) return fail(res, 404, "الكشف غير موجود");
     let payload = null;
@@ -509,6 +559,9 @@ const OPS = {
         id: row.id,
         title: row.title || "",
         payload,
+        ownerId: row.user_id,
+        createdBy: row.created_by || "",
+        createdByName: row.created_by_name || "",
         createdAt: Number(row.created_at),
         updatedAt: Number(row.updated_at)
       }
@@ -516,20 +569,37 @@ const OPS = {
   },
 
   async deleteReport(req, res, p, id, user) {
+    if (user.role !== "admin") return fail(res, 403, "حذف الكشوف للمدير فقط");
     const reportId = String(p.id || "").trim();
     if (!reportId) return fail(res, 400, "رقم الكشف مطلوب");
     const db = getPool();
     await ensureReportsTable(db);
-    await db.query("DELETE FROM reports WHERE user_id = $1 AND id = $2", [user.id, reportId]);
+    const ownerId = String(p.ownerId || "").trim();
+    if (ownerId) await db.query("DELETE FROM reports WHERE user_id = $1 AND id = $2", [ownerId, reportId]);
+    else await db.query("DELETE FROM reports WHERE id = $1", [reportId]);
+    await db.query("INSERT INTO login_logs (email,status) VALUES ($1,'ADMIN_DELETE_REPORT')", [user.email]);
     res.json({ deleted: true });
   },
 
   async overview(req, res) {
     const db = getPool();
+    await ensureReportsTable(db);
     const users = (await db.query("SELECT id,name,email,role,active,last_login,created_at FROM users ORDER BY created_at")).rows;
     const logs = (await db.query("SELECT ts,email,status FROM login_logs ORDER BY ts DESC LIMIT 50")).rows;
+    const counts = (await db.query("SELECT user_id, count(*) AS c FROM reports GROUP BY user_id")).rows;
+    const byUser = {};
+    counts.forEach((c) => { byUser[String(c.user_id)] = Number(c.c); });
     res.json({
-      users: users.map((u) => ({ id: u.id, name: u.name, email: u.email, role: u.role, active: u.active, lastLogin: u.last_login })),
+      users: users.map((u) => ({
+        id: u.id,
+        name: u.name,
+        email: u.email,
+        role: isOwnerEmail(u.email) ? "admin" : u.role,
+        owner: isOwnerEmail(u.email),
+        active: u.active,
+        lastLogin: u.last_login,
+        reportCount: byUser[String(u.id)] || 0
+      })),
       logs: logs.map((l) => ({ time: l.ts, email: l.email, status: l.status }))
     });
   },
@@ -544,20 +614,36 @@ const OPS = {
     res.json({ message: "تم تعيين كلمة المرور الجديدة" });
   },
 
-  async adminToggle(req, res, p, id) {
+  async adminSetRole(req, res, p, id, user) {
+    const role = String(p.role || "").trim().toLowerCase();
+    if (role !== "admin" && role !== "user") return fail(res, 400, "الصلاحية غير معروفة");
+    const db = getPool();
+    const { rows } = await db.query("SELECT id,email,role FROM users WHERE id = $1", [id]);
+    const u = rows[0];
+    if (!u) return fail(res, 404, "المستخدم غير موجود");
+    if (isOwnerEmail(u.email)) return fail(res, 400, "حساب صاحب المركز مدير دايماً");
+    if (String(u.id) === String(user.id)) return fail(res, 400, "مش ممكن تغيّر صلاحية حسابك انت");
+    await db.query("UPDATE users SET role = $1 WHERE id = $2", [role, u.id]);
+    await db.query("INSERT INTO login_logs (email,status) VALUES ($1,$2)", [u.email, role === "admin" ? "ADMIN_PROMOTE" : "ADMIN_DEMOTE"]);
+    res.json({ id: u.id, role });
+  },
+
+  async adminToggle(req, res, p, id, user) {
     const db = getPool();
     const { rows } = await db.query("SELECT id,email,role,active FROM users WHERE id = $1", [id]);
     const u = rows[0];
     if (!u) return fail(res, 404, "المستخدم غير موجود");
-    if (u.role === "admin") return fail(res, 400, "لا يمكن تعطيل المدير");
+    if (isOwnerEmail(u.email)) return fail(res, 400, "حساب صاحب المركز مش بيتوقف");
+    if (String(u.id) === String(user.id)) return fail(res, 400, "مش ممكن توقف حسابك انت");
     const upd = await db.query("UPDATE users SET active = NOT active WHERE id = $1 RETURNING active", [u.id]);
     await db.query("INSERT INTO login_logs (email,status) VALUES ($1,$2)", [u.email, upd.rows[0].active ? "ADMIN_ENABLE" : "ADMIN_DISABLE"]);
     res.json({ active: upd.rows[0].active });
   }
 };
 
-const ADMIN_OPS = new Set(["overview", "adminReset", "adminToggle"]);
+const ADMIN_OPS = new Set(["overview", "adminReset", "adminToggle", "adminSetRole"]);
 /* Ops any signed-in account may call: the JWT decides whose password it is. */
+const REPORT_OPS = new Set(["saveReport", "listReports", "getReport", "deleteReport"]);
 const AUTH_OPS = new Set(["changePassword", "passwordChangeStart", "passwordChangeVerify", "passwordChangeResend", "saveReport", "listReports", "getReport", "deleteReport"]);
 
 const loginLimiter = makeLimiter({ windowMs: 15 * 60e3, max: 10, keyFn: (r) => r.ip + "|" + norm(r.body && r.body.payload && r.body.payload.email) });
@@ -594,12 +680,30 @@ app.post("/api", async (req, res) => {
     if (ADMIN_OPS.has(op)) {
       const user = getUser(req);
       if (!user) return fail(res, 401, "غير مصرح");
-      if (user.role !== "admin") return fail(res, 403, "للمدير فقط");
-      return await fn(req, res, payload, id);
+      /* الدور بيتقرأ من قاعدة البيانات كل مرة، فتعيين مدير أو إيقافه بيسري فوراً
+         ومش محتاج حد يعمل دخول تاني. صاحب المركز مدير دايماً. */
+      const db = getPool();
+      const { rows } = await db.query("SELECT id,email,role,active FROM users WHERE id = $1", [user.id]);
+      const row = rows[0];
+      if (!row) return fail(res, 401, "غير مصرح");
+      if (row.active === false) return fail(res, 403, "الحساب موقوف");
+      const role = isOwnerEmail(row.email) ? "admin" : row.role;
+      if (role !== "admin") return fail(res, 403, "للمدير فقط");
+      return await fn(req, res, payload, id, { ...user, role, email: row.email });
     }
     if (AUTH_OPS.has(op)) {
       const user = getUser(req);
       if (!user) return fail(res, 401, "غير مصرح");
+      /* عمليات الكشوف بتتحكم بالدور الحقيقي من قاعدة البيانات مش بالدور اللي في التوكن */
+      if (REPORT_OPS.has(op)) {
+        const db = getPool();
+        const { rows } = await db.query("SELECT email,role,active FROM users WHERE id = $1", [user.id]);
+        const row = rows[0];
+        if (!row) return fail(res, 401, "غير مصرح");
+        if (row.active === false) return fail(res, 403, "الحساب موقوف");
+        user.role = isOwnerEmail(row.email) ? "admin" : row.role;
+        user.email = row.email;
+      }
       const limiter = AUTH_LIMITERS[op] || verifyCodeLimiter;
       return limiter(req, res, () => fn(req, res, payload, id, user));
     }
