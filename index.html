@@ -85,6 +85,36 @@
       <p class="hint" id="userProfileText"></p>
     </div>
 
+    <!-- تغيير كلمة السر: (1) كلمة السر الحالية والجديدة والبريد، (2) كود التحقق -->
+    <div class="card" id="pwCard" style="display:none;">
+      <h3 style="margin-top:0;">تغيير كلمة السر</h3>
+      <p class="hint" id="pwWho" style="margin-top:0;"></p>
+
+      <form id="pwForm" class="grid">
+        <label>كلمة المرور الحالية <input type="password" id="pwCurrent" required autocomplete="current-password" /></label>
+        <label>كلمة المرور الجديدة (8 أحرف على الأقل) <input type="password" id="pwNew" minlength="8" required autocomplete="new-password" /></label>
+        <label>تأكيد كلمة المرور الجديدة <input type="password" id="pwRepeat" minlength="8" required autocomplete="new-password" /></label>
+        <label>البريد الإلكتروني (هيوصلك عليه كود التحقق) <input type="email" id="pwEmail" required autocomplete="email" /></label>
+        <p class="hint" style="margin:0;">اتأكد إنك تقدر تفتح البريد ده دلوقتي. الكود بيتبعت عليه ومش بيتحفظ في الصفحة.</p>
+        <div class="row-actions">
+          <button class="primary" type="submit" id="pwStartBtn">إرسال كود التحقق</button>
+        </div>
+      </form>
+
+      <form id="pwCodeForm" class="grid" style="display:none;">
+        <p class="hint" id="pwCodeNote" style="margin:0;"></p>
+        <label>كود التحقق <input type="text" id="pwCode" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="6 أرقام" dir="ltr" style="letter-spacing:8px; text-align:center; font-family:ui-monospace, SFMono-Regular, Menlo, monospace;" required /></label>
+        <div class="row-actions" style="align-items:center;">
+          <button class="primary" type="submit" id="pwVerifyBtn">تأكيد وتغيير كلمة السر</button>
+          <button type="button" id="pwResendBtn">إرسال كود تاني</button>
+          <button type="button" id="pwBackBtn">رجوع</button>
+          <span class="hint" id="pwTimer"></span>
+        </div>
+      </form>
+
+      <div id="pwMsg" class="msg"></div>
+    </div>
+
     <div class="card" id="adminCard" style="display:none;">
       <h3 style="margin-top:0;">لوحة المدير</h3>
       <p class="hint">كلمات المرور مشفّرة في الخادم ولا تُعرض كنص واضح؛ يمكنك إعادة تعيين كلمة المرور لأي حساب، أو تعطيله/تفعيله، أو مراجعة سجل المحاولات.</p>
@@ -116,6 +146,11 @@
     const btnLogout = document.getElementById("btnLogout");
     const btnRefreshAdmin = document.getElementById("btnRefreshAdmin");
     const authMsg = document.getElementById("authMsg");
+    const pwCard = document.getElementById("pwCard");
+    const pwForm = document.getElementById("pwForm");
+    const pwCodeForm = document.getElementById("pwCodeForm");
+    const pwMsg = document.getElementById("pwMsg");
+    const pwTimer = document.getElementById("pwTimer");
 
     function esc(v) {
       return String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -131,6 +166,9 @@
       if (url === "/api/forgot-password") return { op: "forgot" };
       if (url === "/api/reset-password") return { op: "reset" };
       if (url === "/api/admin/overview") return { op: "overview" };
+      if (url === "/api/change-password/start") return { op: "passwordChangeStart" };
+      if (url === "/api/change-password/resend") return { op: "passwordChangeResend" };
+      if (url === "/api/change-password/verify") return { op: "passwordChangeVerify" };
       let m = url.match(/^\/api\/admin\/users\/([^/]+)\/reset-password$/);
       if (m) return { op: "adminReset", id: decodeURIComponent(m[1]) };
       m = url.match(/^\/api\/admin\/users\/([^/]+)\/toggle$/);
@@ -157,8 +195,12 @@
         sessionInfo.textContent = "غير مسجل دخول";
         btnLogout.style.display = "none"; btnRefreshAdmin.style.display = "none";
         authCard.style.display = "block"; userCard.style.display = "none"; adminCard.style.display = "none";
+        pwCard.style.display = "none"; pwReset();
         return;
       }
+      pwCard.style.display = "block";
+      document.getElementById("pwWho").textContent = `الحساب: ${user.name} — ${user.email}`;
+      if (!document.getElementById("pwEmail").value) document.getElementById("pwEmail").value = user.email || "";
       sessionInfo.textContent = `مسجل دخول: ${user.name} (${user.email}) — الدور: ${user.role}`;
       btnLogout.style.display = "inline-block";
       authCard.style.display = "none";
@@ -253,6 +295,137 @@
           await api(`/api/admin/users/${toggleId}/toggle`, { method: "PATCH" }); loadAdminOverview();
         }
       } catch (err) { alert(err.message); }
+    });
+
+    /* ====== تغيير كلمة السر بالتحقق من البريد ======
+       خطوة 1: كلمة السر الحالية والجديدة والبريد اللي هيوصله الكود.
+       خطوة 2: الكود اللي وصله. السيرفر هو اللي بيولّد الكود، وبيحفظ كلمة السر
+       الجديدة مشفرة، ومش بيطبقها غير لما الكود يرجع صح. */
+    const PW_TTL_FALLBACK = 600;
+    let pwState = { requestId: "", email: "", expiresAt: 0, resendAt: 0, tick: null };
+
+    function showPwMsg(text, ok = false) { pwMsg.textContent = text; pwMsg.className = "msg " + (ok ? "ok" : "err"); }
+    function clearPwMsg() { pwMsg.className = "msg"; pwMsg.textContent = ""; }
+
+    function pwReset() {
+      if (pwState.tick) { clearInterval(pwState.tick); pwState.tick = null; }
+      pwState = { requestId: "", email: "", expiresAt: 0, resendAt: 0, tick: null };
+      pwForm.style.display = "grid";
+      pwCodeForm.style.display = "none";
+      document.getElementById("pwCode").value = "";
+      document.getElementById("pwCodeNote").textContent = "";
+      pwTimer.textContent = "";
+      document.getElementById("pwStartBtn").disabled = false;
+      document.getElementById("pwStartBtn").textContent = "إرسال كود التحقق";
+      document.getElementById("pwVerifyBtn").disabled = false;
+      document.getElementById("pwVerifyBtn").textContent = "تأكيد وتغيير كلمة السر";
+      document.getElementById("pwResendBtn").disabled = false;
+      document.getElementById("pwResendBtn").textContent = "إرسال كود تاني";
+      clearPwMsg();
+    }
+
+    function pwPaint() {
+      const left = Math.max(0, pwState.expiresAt - Date.now());
+      const wait = Math.max(0, pwState.resendAt - Date.now());
+      const resendBtn = document.getElementById("pwResendBtn");
+      const verifyBtn = document.getElementById("pwVerifyBtn");
+      resendBtn.disabled = wait > 0;
+      resendBtn.textContent = wait > 0 ? `إرسال كود تاني (${Math.ceil(wait / 1000)})` : "إرسال كود تاني";
+      if (left <= 0) {
+        pwTimer.textContent = "انتهت صلاحية الكود. اضغط «رجوع» وابعت كود جديد.";
+        verifyBtn.disabled = true;
+        resendBtn.disabled = true;
+        if (pwState.tick) { clearInterval(pwState.tick); pwState.tick = null; }
+        return;
+      }
+      const mins = Math.floor(left / 60000);
+      const secs = Math.floor((left % 60000) / 1000);
+      pwTimer.textContent = `الكود صالح لمدة ${mins}:${String(secs).padStart(2, "0")}`;
+      verifyBtn.disabled = false;
+    }
+
+    function pwStartTimer() {
+      if (pwState.tick) { clearInterval(pwState.tick); pwState.tick = null; }
+      pwPaint();
+      pwState.tick = setInterval(pwPaint, 1000);
+    }
+
+    pwForm.addEventListener("submit", async (e) => {
+      e.preventDefault(); clearPwMsg();
+      const currentPassword = document.getElementById("pwCurrent").value;
+      const newPassword = document.getElementById("pwNew").value;
+      const repeat = document.getElementById("pwRepeat").value;
+      const email = document.getElementById("pwEmail").value.trim().toLowerCase();
+      if (!currentPassword) return showPwMsg("اكتب كلمة المرور الحالية.");
+      if (newPassword.length < 8) return showPwMsg("كلمة المرور الجديدة لازم 8 أحرف أو أكتر.");
+      if (newPassword !== repeat) return showPwMsg("كلمة المرور الجديدة وتأكيدها مش زي بعض.");
+      if (newPassword === currentPassword) return showPwMsg("كلمة المرور الجديدة لازم تختلف عن الحالية.");
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return showPwMsg("اكتب بريد إلكتروني صحيح، الكود بيتبعت عليه.");
+      const btn = document.getElementById("pwStartBtn");
+      btn.disabled = true; btn.textContent = "جاري الإرسال…";
+      try {
+        const data = await api("/api/change-password/start", { method: "POST", body: JSON.stringify({ currentPassword, newPassword, email }) });
+        pwState.requestId = String(data.requestId || "");
+        pwState.email = String(data.email || email);
+        pwState.expiresAt = Date.now() + (Number(data.expiresInSeconds) || PW_TTL_FALLBACK) * 1000;
+        pwState.resendAt = Date.now() + (Number(data.resendAfterSeconds) || 60) * 1000;
+        document.getElementById("pwCode").value = "";
+        document.getElementById("pwCodeNote").textContent = `بعتنا كود 6 أرقام على ${pwState.email}. اكتبه تحت عشان التغيير يتم. لو مش لاقيه، بص في الـSpam.`;
+        pwForm.style.display = "none";
+        pwCodeForm.style.display = "grid";
+        pwStartTimer();
+        document.getElementById("pwCode").focus();
+        showPwMsg("بعتنالك كود على البريد.", true);
+      } catch (err) {
+        showPwMsg(err && err.message === "غير مصرح" ? "الجلسة انتهت. سجّل الدخول تاني." : (err.message || "مقدرناش نبعت الكود."));
+      } finally {
+        btn.disabled = false; btn.textContent = "إرسال كود التحقق";
+      }
+    });
+
+    pwCodeForm.addEventListener("submit", async (e) => {
+      e.preventDefault(); clearPwMsg();
+      if (!pwState.requestId) return showPwMsg("ابدأ تغيير كلمة السر من الأول.");
+      const code = String(document.getElementById("pwCode").value || "").replace(/\D/g, "");
+      if (code.length !== 6) return showPwMsg("الكود 6 أرقام.");
+      const btn = document.getElementById("pwVerifyBtn");
+      btn.disabled = true; btn.textContent = "جاري التحقق…";
+      try {
+        const data = await api("/api/change-password/verify", { method: "POST", body: JSON.stringify({ requestId: pwState.requestId, code }) });
+        pwReset();
+        showPwMsg(data.message || "تم تحديث كلمة السر.", true);
+        document.getElementById("pwCurrent").value = "";
+        document.getElementById("pwNew").value = "";
+        document.getElementById("pwRepeat").value = "";
+      } catch (err) {
+        showPwMsg(err && err.message === "غير مصرح" ? "الجلسة انتهت. سجّل الدخول تاني." : (err.message || "مقدرناش نتحقق من الكود."));
+      } finally {
+        btn.disabled = false; btn.textContent = "تأكيد وتغيير كلمة السر";
+      }
+    });
+
+    document.getElementById("pwResendBtn").addEventListener("click", async () => {
+      clearPwMsg();
+      if (!pwState.requestId) return showPwMsg("ابدأ تغيير كلمة السر من الأول.");
+      const btn = document.getElementById("pwResendBtn");
+      btn.disabled = true;
+      try {
+        const data = await api("/api/change-password/resend", { method: "POST", body: JSON.stringify({ requestId: pwState.requestId }) });
+        pwState.expiresAt = Date.now() + (Number(data.expiresInSeconds) || PW_TTL_FALLBACK) * 1000;
+        pwState.resendAt = Date.now() + (Number(data.resendAfterSeconds) || 60) * 1000;
+        document.getElementById("pwCode").value = "";
+        document.getElementById("pwCodeNote").textContent = `بعتنا كود جديد على ${pwState.email}. الكود القديم مبقاش شغال.`;
+        showPwMsg("بعتنالك كود جديد.", true);
+      } catch (err) {
+        showPwMsg(err.message || "مقدرناش نبعت الكود.");
+      } finally {
+        pwStartTimer();
+      }
+    });
+
+    document.getElementById("pwBackBtn").addEventListener("click", () => {
+      pwReset();
+      document.getElementById("pwCode").value = "";
     });
 
     btnRefreshAdmin.addEventListener("click", loadAdminOverview);
