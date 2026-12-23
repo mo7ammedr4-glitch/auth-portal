@@ -8,6 +8,20 @@ const MIN_PASS = 8;
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(48).toString("hex");
 if (!process.env.JWT_SECRET) console.warn("[auth] JWT_SECRET مش متحدد — السر هيتغير مع كل تشغيل والجلسات هتبوظ.");
 
+/* ====== كود تحقق على البريد قبل تغيير كلمة السر ======
+   الكود بيتولد على السيرفر، مربوط بحساب واحد وطلب واحد، ومخزّن كـhash بس.
+   كلمة السر الجديدة بتتخزن مشفرة ومش بتتطبق غير لما الكود يرجع صح، فطلب
+   اتقطع في النص مبيغيّرش حاجة. */
+const CODE_TTL_MS = 10 * 60 * 1000;
+const CODE_RESEND_MS = 60 * 1000;
+const CODE_MAX_SENDS = 3;
+const CODE_MAX_ATTEMPTS = 5;
+const BREVO_ENDPOINT = "https://api.brevo.com/v3/smtp/email";
+/* Brevo بيبعت من عنوان موثّق على الحساب (بريد أو دومين). العنوان ملوش مكان في الكود: بيجي من
+   BREVO_FROM، والاسم اللي بيظهر للمستخدم من BREVO_FROM_NAME أو "CheckUp3". */
+const mailFrom = () => String(process.env.BREVO_FROM || "").trim();
+const mailFromName = () => String(process.env.BREVO_FROM_NAME || "CheckUp3").trim() || "CheckUp3";
+
 const app = express();
 app.disable("x-powered-by");
 app.use((req, res, next) => {
@@ -41,6 +55,119 @@ function getUser(req) {
   const t = h.startsWith("Bearer ") ? h.slice(7) : null;
   if (!t) return null;
   try { return jwt.verify(t, JWT_SECRET); } catch { return null; }
+}
+
+const sha256 = (s) => crypto.createHash("sha256").update(s).digest("hex");
+
+function sameHash(a, b) {
+  const x = Buffer.from(String(a || ""), "utf8");
+  const y = Buffer.from(String(b || ""), "utf8");
+  if (x.length !== y.length) return false;
+  return crypto.timingSafeEqual(x, y);
+}
+
+/* The table is created on first use so the deploy needs no separate migration step.
+   CREATE ... IF NOT EXISTS is safe to run on every cold start. */
+let codeTableReady = null;
+function ensureCodeTable(db) {
+  if (!codeTableReady) {
+    codeTableReady = (async () => {
+      await db.query(`CREATE TABLE IF NOT EXISTS pwd_change_codes (
+        id text PRIMARY KEY,
+        user_id text NOT NULL,
+        email text NOT NULL,
+        code_hash text NOT NULL,
+        pass_hash text NOT NULL,
+        expires_at bigint NOT NULL,
+        attempts integer NOT NULL DEFAULT 0,
+        sends integer NOT NULL DEFAULT 1,
+        last_sent_at bigint NOT NULL,
+        consumed boolean NOT NULL DEFAULT false,
+        created_at bigint NOT NULL
+      )`);
+      await db.query("CREATE INDEX IF NOT EXISTS pwd_change_codes_user_idx ON pwd_change_codes (user_id)");
+    })().catch((err) => { codeTableReady = null; throw err; });
+  }
+  return codeTableReady;
+}
+
+function codeEmailHtml(code, minutes) {
+  return `<!doctype html><html dir="rtl" lang="ar"><body style="margin:0;padding:24px;background:#0b1220;font-family:Tahoma,Arial,sans-serif;color:#e5e7eb">
+  <div style="max-width:480px;margin:0 auto;background:#111c2e;border:1px solid #22304a;border-radius:16px;padding:24px">
+    <h2 style="margin:0 0 8px;font-size:18px;color:#ffffff">كود تغيير كلمة السر</h2>
+    <p style="margin:0 0 16px;font-size:13px;line-height:1.9;color:#9fb0c8">وصلنا طلب لتغيير كلمة السر على حسابك في CheckUp3. اكتب الكود ده في التطبيق عشان التغيير يتم:</p>
+    <div style="font-family:monospace;font-size:34px;letter-spacing:10px;text-align:center;background:#0b1220;border:1px solid #22304a;border-radius:12px;padding:16px 8px;color:#34d399;font-weight:bold">${code}</div>
+    <p style="margin:16px 0 0;font-size:12px;line-height:1.9;color:#9fb0c8">الكود صالح ${minutes} دقايق وبس، وبيتستخدم مرة واحدة.</p>
+    <p style="margin:8px 0 0;font-size:12px;line-height:1.9;color:#fbbf24">لو مش انت اللي طلبت ده، متكتبش الكود وكلّم مدير المركز. كلمة السر مش هتتغير.</p>
+  </div></body></html>`;
+}
+
+function codeEmailText(code, minutes) {
+  return "كود تغيير كلمة السر في CheckUp3: " + code + "\n" +
+    "الكود صالح " + minutes + " دقايق وبس، وبيتستخدم مرة واحدة.\n" +
+    "لو مش انت اللي طلبت ده، متكتبش الكود وكلّم مدير المركز.";
+}
+
+/* Throws an Error with .code = "mail_not_configured" when the key or the sender is
+   missing, and "mail_failed" when Brevo refuses, so the route can answer in Arabic. */
+async function sendCodeEmail(to, code) {
+  const key = String(process.env.BREVO_API_KEY || "").trim();
+  if (!key) {
+    const err = new Error("BREVO_API_KEY is not set");
+    err.code = "mail_not_configured";
+    err.missing = "BREVO_API_KEY";
+    throw err;
+  }
+  const from = mailFrom();
+  if (!from) {
+    const err = new Error("BREVO_FROM is not set");
+    err.code = "mail_not_configured";
+    err.missing = "BREVO_FROM";
+    throw err;
+  }
+  if (typeof fetch !== "function") {
+    const err = new Error("fetch is not available on this runtime");
+    err.code = "mail_failed";
+    throw err;
+  }
+  const minutes = Math.round(CODE_TTL_MS / 60000);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  let response;
+  try {
+    response = await fetch(BREVO_ENDPOINT, {
+      method: "POST",
+      headers: { "api-key": key, "Content-Type": "application/json", accept: "application/json" },
+      body: JSON.stringify({
+        sender: { email: from, name: mailFromName() },
+        to: [{ email: to }],
+        subject: "كود تغيير كلمة السر — CheckUp3",
+        htmlContent: codeEmailHtml(code, minutes),
+        textContent: codeEmailText(code, minutes)
+      }),
+      signal: controller.signal
+    });
+  } catch (e) {
+    const err = new Error("mail request failed: " + (e && e.message));
+    err.code = "mail_failed";
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!response.ok) {
+    let detail = "";
+    try { detail = String(await response.text()).slice(0, 300); } catch (e) { detail = ""; }
+    console.error("[auth] Brevo refused the send", response.status, detail);
+    const err = new Error("Brevo " + response.status);
+    err.code = "mail_failed";
+    err.status = response.status;
+    throw err;
+  }
+}
+
+function mailConfigMessage(err) {
+  const name = (err && err.missing) || "BREVO_API_KEY";
+  return "إرسال الكود مش متظبط على السيرفر: " + name + " ناقص. كلّم مدير المركز.";
 }
 
 const OPS = {
@@ -125,6 +252,147 @@ const OPS = {
     res.json({ message: "تم تحديث كلمة المرور بنجاح" });
   },
 
+  async changePassword(req, res) {
+    /* The old one-step op is gone: a client that still calls it would change a password
+       with no email check, so it is refused instead of silently bypassing the code. */
+    return fail(res, 426, "حدّث التطبيق لآخر نسخة عشان تقدر تغيّر كلمة السر بالتحقق من البريد.");
+  },
+
+  /* Step 1: the signed-in account proves the current password, says where the code goes,
+     and gets back a request id. Nothing about the password changes yet. */
+  async passwordChangeStart(req, res, p, id, user) {
+    const currentPassword = String(p.currentPassword || "");
+    const newPassword = String(p.newPassword || "");
+    const email = norm(p.email);
+    if (!currentPassword) return fail(res, 400, "اكتب كلمة المرور الحالية");
+    if (newPassword.length < MIN_PASS) return fail(res, 400, "كلمة المرور الجديدة لازم تكون " + MIN_PASS + " أحرف على الأقل");
+    if (currentPassword === newPassword) return fail(res, 400, "كلمة المرور الجديدة لازم تختلف عن الحالية");
+    if (!validEmail(email)) return fail(res, 400, "اكتب بريد إلكتروني صحيح عشان يوصلك الكود");
+
+    const db = getPool();
+    const { rows } = await db.query("SELECT id,email,active,pass_hash FROM users WHERE id = $1", [user.id]);
+    const u = rows[0];
+    if (!u) return fail(res, 404, "المستخدم غير موجود");
+    if (!u.active) return fail(res, 403, "الحساب موقوف");
+    if (!bcrypt.compareSync(currentPassword, u.pass_hash)) {
+      await db.query("INSERT INTO login_logs (email,status) VALUES ($1,'PASSWORD_CHANGE_FAIL')", [u.email]);
+      return fail(res, 400, "كلمة المرور الحالية غير صحيحة");
+    }
+
+    await ensureCodeTable(db);
+    /* One live request per account: a new start drops whatever was pending before. */
+    await db.query("DELETE FROM pwd_change_codes WHERE user_id = $1", [u.id]);
+
+    const requestId = crypto.randomUUID();
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+    const now = Date.now();
+    await db.query(
+      "INSERT INTO pwd_change_codes (id,user_id,email,code_hash,pass_hash,expires_at,attempts,sends,last_sent_at,consumed,created_at) VALUES ($1,$2,$3,$4,$5,$6,0,1,$7,false,$7)",
+      [requestId, u.id, email, sha256(requestId + ":" + code), bcrypt.hashSync(newPassword, 12), now + CODE_TTL_MS, now]
+    );
+
+    try {
+      await sendCodeEmail(email, code);
+    } catch (err) {
+      await db.query("DELETE FROM pwd_change_codes WHERE id = $1", [requestId]);
+      if (err && err.code === "mail_not_configured")
+        return fail(res, 503, mailConfigMessage(err));
+      return fail(res, 502, "مقدرناش نبعت الكود على البريد ده. اتأكد من العنوان وجرّب تاني.");
+    }
+
+    await db.query("INSERT INTO login_logs (email,status) VALUES ($1,'PASSWORD_CHANGE_CODE_SENT')", [email]);
+    res.json({
+      requestId,
+      email,
+      expiresInSeconds: Math.round(CODE_TTL_MS / 1000),
+      resendAfterSeconds: Math.round(CODE_RESEND_MS / 1000),
+      message: "بعتنالك كود تحقق على " + email
+    });
+  },
+
+  /* Step 2: the code comes back. Only a correct, unexpired, unused code applies the
+     password hash that step 1 stored. */
+  async passwordChangeVerify(req, res, p, id, user) {
+    const requestId = String(p.requestId || "").trim();
+    const code = String(p.code || "").replace(/\D/g, "");
+    if (!requestId) return fail(res, 400, "الطلب غير معروف. ابدأ تغيير كلمة السر من الأول");
+    if (code.length !== 6) return fail(res, 400, "الكود 6 أرقام");
+
+    const db = getPool();
+    await ensureCodeTable(db);
+    const { rows } = await db.query("SELECT * FROM pwd_change_codes WHERE id = $1 AND user_id = $2", [requestId, user.id]);
+    const rec = rows[0];
+    if (!rec || rec.consumed) return fail(res, 400, "الطلب ده خلص. ابدأ تغيير كلمة السر من الأول");
+    if (Date.now() > Number(rec.expires_at)) {
+      await db.query("DELETE FROM pwd_change_codes WHERE id = $1", [requestId]);
+      return fail(res, 400, "الكود انتهت صلاحيته. اطلب كود جديد");
+    }
+    if (Number(rec.attempts) >= CODE_MAX_ATTEMPTS) {
+      await db.query("DELETE FROM pwd_change_codes WHERE id = $1", [requestId]);
+      return fail(res, 400, "محاولات كتير على الكود ده. ابدأ من الأول");
+    }
+    if (!sameHash(sha256(requestId + ":" + code), rec.code_hash)) {
+      await db.query("UPDATE pwd_change_codes SET attempts = attempts + 1 WHERE id = $1", [requestId]);
+      return fail(res, 400, "الكود غلط. اتأكد منه وجرّب تاني");
+    }
+
+    /* Single use: the row is claimed in one statement, so two requests racing on the
+       same code cannot both apply a password. */
+    const claim = await db.query(
+      "UPDATE pwd_change_codes SET consumed = true WHERE id = $1 AND consumed = false RETURNING pass_hash",
+      [requestId]
+    );
+    if (!claim.rows[0]) return fail(res, 400, "الكود ده اتستخدم قبل كده. ابدأ من الأول");
+
+    const upd = await db.query("UPDATE users SET pass_hash = $1 WHERE id = $2 RETURNING email", [claim.rows[0].pass_hash, user.id]);
+    await db.query("DELETE FROM pwd_change_codes WHERE id = $1", [requestId]);
+    if (!upd.rows[0]) return fail(res, 404, "المستخدم غير موجود");
+    await db.query("INSERT INTO login_logs (email,status) VALUES ($1,'PASSWORD_CHANGE_OK')", [upd.rows[0].email]);
+    res.json({ message: "تم تحديث كلمة السر بعد التحقق من البريد" });
+  },
+
+  /* A new code for the same request, to the same address. Capped by a cooldown and a
+     send count so the endpoint cannot be used as an email cannon. */
+  async passwordChangeResend(req, res, p, id, user) {
+    const requestId = String(p.requestId || "").trim();
+    if (!requestId) return fail(res, 400, "الطلب غير معروف. ابدأ تغيير كلمة السر من الأول");
+
+    const db = getPool();
+    await ensureCodeTable(db);
+    const { rows } = await db.query("SELECT * FROM pwd_change_codes WHERE id = $1 AND user_id = $2", [requestId, user.id]);
+    const rec = rows[0];
+    if (!rec || rec.consumed) return fail(res, 400, "الطلب ده خلص. ابدأ تغيير كلمة السر من الأول");
+    if (Date.now() > Number(rec.expires_at)) {
+      await db.query("DELETE FROM pwd_change_codes WHERE id = $1", [requestId]);
+      return fail(res, 400, "الكود انتهت صلاحيته. ابدأ من الأول");
+    }
+    if (Number(rec.sends) >= CODE_MAX_SENDS) return fail(res, 429, "بعتنالك الكود " + CODE_MAX_SENDS + " مرات. ابدأ تغيير كلمة السر من الأول");
+    const waitMs = CODE_RESEND_MS - (Date.now() - Number(rec.last_sent_at));
+    if (waitMs > 0) return fail(res, 429, "استنى " + Math.ceil(waitMs / 1000) + " ثانية قبل ما تطلب كود جديد");
+
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+    const now = Date.now();
+    try {
+      await sendCodeEmail(rec.email, code);
+    } catch (err) {
+      if (err && err.code === "mail_not_configured")
+        return fail(res, 503, mailConfigMessage(err));
+      return fail(res, 502, "مقدرناش نبعت الكود. جرّب تاني بعد شوية");
+    }
+    await db.query(
+      "UPDATE pwd_change_codes SET code_hash = $1, sends = sends + 1, last_sent_at = $2, attempts = 0, expires_at = $3 WHERE id = $4",
+      [sha256(requestId + ":" + code), now, now + CODE_TTL_MS, requestId]
+    );
+    await db.query("INSERT INTO login_logs (email,status) VALUES ($1,'PASSWORD_CHANGE_CODE_SENT')", [rec.email]);
+    res.json({
+      requestId,
+      email: rec.email,
+      expiresInSeconds: Math.round(CODE_TTL_MS / 1000),
+      resendAfterSeconds: Math.round(CODE_RESEND_MS / 1000),
+      message: "بعتنا كود جديد على " + rec.email
+    });
+  },
+
   async overview(req, res) {
     const db = getPool();
     const users = (await db.query("SELECT id,name,email,role,active,last_login,created_at FROM users ORDER BY created_at")).rows;
@@ -158,11 +426,24 @@ const OPS = {
 };
 
 const ADMIN_OPS = new Set(["overview", "adminReset", "adminToggle"]);
+/* Ops any signed-in account may call: the JWT decides whose password it is. */
+const AUTH_OPS = new Set(["changePassword", "passwordChangeStart", "passwordChangeVerify", "passwordChangeResend"]);
 
 const loginLimiter = makeLimiter({ windowMs: 15 * 60e3, max: 10, keyFn: (r) => r.ip + "|" + norm(r.body && r.body.payload && r.body.payload.email) });
 const registerLimiter = makeLimiter({ windowMs: 60 * 60e3, max: 10 });
 const forgotLimiter = makeLimiter({ windowMs: 15 * 60e3, max: 3, keyFn: (r) => norm(r.body && r.body.payload && r.body.payload.email) || r.ip });
 const resetLimiter = makeLimiter({ windowMs: 15 * 60e3, max: 10, keyFn: (r) => norm(r.body && r.body.payload && r.body.payload.email) || r.ip });
+const authUserKey = (r) => { const u = getUser(r); return "u|" + (u && u.id ? u.id : r.ip); };
+/* Every start sends one email, so it is the tightest of the three. */
+const startCodeLimiter = makeLimiter({ windowMs: 60 * 60e3, max: 10, keyFn: authUserKey });
+const verifyCodeLimiter = makeLimiter({ windowMs: 15 * 60e3, max: 20, keyFn: authUserKey });
+const resendCodeLimiter = makeLimiter({ windowMs: 15 * 60e3, max: 6, keyFn: authUserKey });
+const AUTH_LIMITERS = {
+  changePassword: makeLimiter({ windowMs: 15 * 60e3, max: 10, keyFn: authUserKey }),
+  passwordChangeStart: startCodeLimiter,
+  passwordChangeVerify: verifyCodeLimiter,
+  passwordChangeResend: resendCodeLimiter
+};
 
 app.post("/api", async (req, res) => {
   const op = String((req.body && req.body.op) || "");
@@ -179,12 +460,18 @@ app.post("/api", async (req, res) => {
       if (user.role !== "admin") return fail(res, 403, "للمدير فقط");
       return await fn(req, res, payload, id);
     }
+    if (AUTH_OPS.has(op)) {
+      const user = getUser(req);
+      if (!user) return fail(res, 401, "غير مصرح");
+      const limiter = AUTH_LIMITERS[op] || verifyCodeLimiter;
+      return limiter(req, res, () => fn(req, res, payload, id, user));
+    }
     const limiter = op === "login" ? loginLimiter : op === "register" ? registerLimiter : op === "forgot" ? forgotLimiter : op === "reset" ? resetLimiter : null;
     if (limiter) return limiter(req, res, () => fn(req, res, payload, id));
     return await fn(req, res, payload, id);
   } catch (e) {
     console.error(e);
-    fail(res, 500, "خطأ في الخادم");
+    if (!res.headersSent) fail(res, 500, "خطأ في الخادم");
   }
 });
 
