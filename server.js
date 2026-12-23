@@ -16,9 +16,17 @@ const CODE_TTL_MS = 10 * 60 * 1000;
 const CODE_RESEND_MS = 60 * 1000;
 const CODE_MAX_SENDS = 3;
 const CODE_MAX_ATTEMPTS = 5;
+const RESEND_ENDPOINT = "https://api.resend.com/emails";
 const BREVO_ENDPOINT = "https://api.brevo.com/v3/smtp/email";
-/* Brevo بيبعت من عنوان موثّق على الحساب (بريد أو دومين). العنوان ملوش مكان في الكود: بيجي من
-   BREVO_FROM، والاسم اللي بيظهر للمستخدم من BREVO_FROM_NAME أو "CheckUp3". */
+/* مزوّد الإرسال: Resend لو RESEND_API_KEY موجود، وإلا Brevo لو BREVO_API_KEY موجود.
+   عنوان المرسل ملوش مكان في الكود: في Resend الافتراضي onboarding@resend.dev،
+   وفي Brevo بيجي من BREVO_FROM. */
+const mailProvider = () => {
+  if (String(process.env.RESEND_API_KEY || "").trim()) return "resend";
+  if (String(process.env.BREVO_API_KEY || "").trim()) return "brevo";
+  return "";
+};
+const resendFrom = () => String(process.env.RESEND_FROM || "").trim() || "CheckUp3 <onboarding@resend.dev>";
 const mailFrom = () => String(process.env.BREVO_FROM || "").trim();
 const mailFromName = () => String(process.env.BREVO_FROM_NAME || "CheckUp3").trim() || "CheckUp3";
 
@@ -111,18 +119,11 @@ function codeEmailText(code, minutes) {
 /* Throws an Error with .code = "mail_not_configured" when the key or the sender is
    missing, and "mail_failed" when Brevo refuses, so the route can answer in Arabic. */
 async function sendCodeEmail(to, code) {
-  const key = String(process.env.BREVO_API_KEY || "").trim();
-  if (!key) {
-    const err = new Error("BREVO_API_KEY is not set");
+  const provider = mailProvider();
+  if (!provider) {
+    const err = new Error("no mail provider configured");
     err.code = "mail_not_configured";
-    err.missing = "BREVO_API_KEY";
-    throw err;
-  }
-  const from = mailFrom();
-  if (!from) {
-    const err = new Error("BREVO_FROM is not set");
-    err.code = "mail_not_configured";
-    err.missing = "BREVO_FROM";
+    err.missing = "RESEND_API_KEY";
     throw err;
   }
   if (typeof fetch !== "function") {
@@ -131,24 +132,40 @@ async function sendCodeEmail(to, code) {
     throw err;
   }
   const minutes = Math.round(CODE_TTL_MS / 60000);
+  const subject = "كود تغيير كلمة السر — CheckUp3";
+  const html = codeEmailHtml(code, minutes);
+  const text = codeEmailText(code, minutes);
+
+  let url;
+  let headers;
+  let body;
+  if (provider === "resend") {
+    const key = String(process.env.RESEND_API_KEY || "").trim();
+    url = RESEND_ENDPOINT;
+    headers = { Authorization: "Bearer " + key, "Content-Type": "application/json" };
+    body = { from: resendFrom(), to: [to], subject, html, text };
+  } else {
+    const key = String(process.env.BREVO_API_KEY || "").trim();
+    const from = mailFrom();
+    if (!from) {
+      const err = new Error("BREVO_FROM is not set");
+      err.code = "mail_not_configured";
+      err.missing = "BREVO_FROM";
+      throw err;
+    }
+    url = BREVO_ENDPOINT;
+    headers = { "api-key": key, "Content-Type": "application/json", accept: "application/json" };
+    body = { sender: { email: from, name: mailFromName() }, to: [{ email: to }], subject, htmlContent: html, textContent: text };
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);
   let response;
   try {
-    response = await fetch(BREVO_ENDPOINT, {
-      method: "POST",
-      headers: { "api-key": key, "Content-Type": "application/json", accept: "application/json" },
-      body: JSON.stringify({
-        sender: { email: from, name: mailFromName() },
-        to: [{ email: to }],
-        subject: "كود تغيير كلمة السر — CheckUp3",
-        htmlContent: codeEmailHtml(code, minutes),
-        textContent: codeEmailText(code, minutes)
-      }),
-      signal: controller.signal
-    });
+    response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: controller.signal });
   } catch (e) {
-    const err = new Error("mail request failed: " + (e && e.message));
+    console.error("[auth] " + provider + " request failed", e && e.message);
+    const err = new Error(provider + " request failed: " + (e && e.message));
     err.code = "mail_failed";
     throw err;
   } finally {
@@ -157,12 +174,14 @@ async function sendCodeEmail(to, code) {
   if (!response.ok) {
     let detail = "";
     try { detail = String(await response.text()).slice(0, 300); } catch (e) { detail = ""; }
-    console.error("[auth] Brevo refused the send", response.status, detail);
-    const err = new Error("Brevo " + response.status);
+    /* the provider's own status and body, so a rejection is diagnosable from the logs */
+    console.error("[auth] " + provider + " refused the send", "status=" + response.status, "to=" + to, "body=" + detail);
+    const err = new Error(provider + " " + response.status);
     err.code = "mail_failed";
     err.status = response.status;
     throw err;
   }
+  console.log("[auth] code email sent via " + provider + " to " + to + " (status " + response.status + ")");
 }
 
 function mailConfigMessage(err) {
