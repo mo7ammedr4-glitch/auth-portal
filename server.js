@@ -5,8 +5,31 @@ const jwt = require("jsonwebtoken");
 const { getPool, ready } = require("./db");
 
 const MIN_PASS = 8;
-const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(48).toString("hex");
-if (!process.env.JWT_SECRET) console.warn("[auth] JWT_SECRET مش متحدد — السر هيتغير مع كل تشغيل والجلسات هتبوظ.");
+/* ====== سر توقيع الجلسات ======
+   لو JWT_SECRET متحدد على Vercel فهو المستخدم. لو مش متحدد، السر بيتشتق من رابط
+   قاعدة البيانات (اللي هو أصلاً سر) بدل ما يتولّد عشوائي كل تشغيل. الفرق مهم:
+   السر العشوائي بيتغير مع كل نسخة جديدة من الدالة على Vercel، فكل التوكنات القديمة
+   بترجع 401 «غير مصرح» بعد أي نشر أو cold start — وده اللي كان بيوقّف المزامنة. */
+const DB_URL_KEYS = [
+  "DATABASE_URL", "POSTGRES_URL", "POSTGRES_PRISMA_URL", "NEON_DATABASE_URL",
+  "DATABASE_URL_UNPOOLED", "POSTGRES_URL_NON_POOLING", "PG_URL", "PGDATABASE_URL"
+];
+function resolveJwtSecret() {
+  if (process.env.JWT_SECRET) return process.env.JWT_SECRET;
+  /* الترتيب ثابت ومكتوب، مش ترتيب مفاتيح البيئة: لو Vercel بيحقن أكتر من رابط
+     قاعدة بيانات، لازم كل النسخ تختار نفس الرابط وإلا السر يختلف بينها. */
+  const named = DB_URL_KEYS.map((k) => process.env[k]).find((v) => typeof v === "string" && /^postgres(ql)?:\/\//.test(v));
+  const dbUrl = named || Object.keys(process.env).sort()
+    .map((k) => process.env[k])
+    .find((v) => typeof v === "string" && /^postgres(ql)?:\/\//.test(v));
+  if (dbUrl) {
+    console.warn("[auth] JWT_SECRET مش متحدد — السر مشتق من رابط قاعدة البيانات. الأفضل تحدد JWT_SECRET على Vercel.");
+    return crypto.createHash("sha256").update("checkup3-jwt|" + dbUrl).digest("hex");
+  }
+  console.warn("[auth] JWT_SECRET مش متحدد — السر هيتغير مع كل تشغيل والجلسات هتبوظ.");
+  return crypto.randomBytes(48).toString("hex");
+}
+const JWT_SECRET = resolveJwtSecret();
 
 /* ====== كود تحقق على البريد قبل تغيير كلمة السر ======
    الكود بيتولد على السيرفر، مربوط بحساب واحد وطلب واحد، ومخزّن كـhash بس.
@@ -679,13 +702,13 @@ app.post("/api", async (req, res) => {
     await ready();
     if (ADMIN_OPS.has(op)) {
       const user = getUser(req);
-      if (!user) return fail(res, 401, "غير مصرح");
+      if (!user) return fail(res, 401, "الجلسة انتهت. اعمل خروج وادخل تاني.");
       /* الدور بيتقرأ من قاعدة البيانات كل مرة، فتعيين مدير أو إيقافه بيسري فوراً
          ومش محتاج حد يعمل دخول تاني. صاحب المركز مدير دايماً. */
       const db = getPool();
       const { rows } = await db.query("SELECT id,email,role,active FROM users WHERE id = $1", [user.id]);
       const row = rows[0];
-      if (!row) return fail(res, 401, "غير مصرح");
+      if (!row) return fail(res, 401, "الحساب مش موجود على السيرفر. اعمل خروج وادخل تاني.");
       if (row.active === false) return fail(res, 403, "الحساب موقوف");
       const role = isOwnerEmail(row.email) ? "admin" : row.role;
       if (role !== "admin") return fail(res, 403, "للمدير فقط");
@@ -693,13 +716,13 @@ app.post("/api", async (req, res) => {
     }
     if (AUTH_OPS.has(op)) {
       const user = getUser(req);
-      if (!user) return fail(res, 401, "غير مصرح");
+      if (!user) return fail(res, 401, "الجلسة انتهت. اعمل خروج وادخل تاني.");
       /* عمليات الكشوف بتتحكم بالدور الحقيقي من قاعدة البيانات مش بالدور اللي في التوكن */
       if (REPORT_OPS.has(op)) {
         const db = getPool();
         const { rows } = await db.query("SELECT email,role,active FROM users WHERE id = $1", [user.id]);
         const row = rows[0];
-        if (!row) return fail(res, 401, "غير مصرح");
+        if (!row) return fail(res, 401, "الحساب مش موجود على السيرفر. اعمل خروج وادخل تاني.");
         if (row.active === false) return fail(res, 403, "الحساب موقوف");
         user.role = isOwnerEmail(row.email) ? "admin" : row.role;
         user.email = row.email;
