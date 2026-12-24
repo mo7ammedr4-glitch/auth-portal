@@ -155,11 +155,60 @@ function ensureCodeTable(db) {
 const REPORT_MAX_BYTES = 6 * 1024 * 1024;
 const REPORT_MAX_ID = 80;
 
+/* ====== حماية من التعليق ======
+   الترحيل (CREATE/ALTER) بياخد أقفال على جدول reports. لو فيه اتصال قديم لسه
+   ماسك قفل، الجملة بتستنى للأبد والطلب بيعلّق من غير أي رد — ده اللي كان بيخلي
+   listReports يفضل 120 ثانية. فبقى: مهلة قفل ومهلة جملة على نفس الاتصال، سقف
+   زمني بالجافاسكريبت على الترحيل كله، والترحيل عمره ما بيرمي خطأ للطلب. */
+const MIGRATION_DEADLINE_MS = 20000;
+const DB_LOCK_TIMEOUT = "3s";
+const DB_STATEMENT_TIMEOUT = "15s";
+const DB_OP_TIMEOUT_MS = 15000;
+/* بعد تعليق، الطلبات الجديدة بترجع بسرعة بدل ما تتراكم على نفس القفل */
+let reportsBusyUntil = 0;
+
+function withTimeout(promise, ms, label) {
+  let timer = null;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error("db_timeout:" + (label || "op"));
+      err.code = "DB_TIMEOUT";
+      reject(err);
+    }, ms);
+  });
+  return Promise.race([promise, deadline]).finally(() => { if (timer) clearTimeout(timer); });
+}
+
+function isMissingTable(err) {
+  const code = err && (err.code || err.errno);
+  const msg = String((err && err.message) || err || "");
+  return code === "42P01" || /relation .*does not exist|does not exist|not found|no such table/i.test(msg);
+}
+
+function isMissingColumn(err) {
+  const code = err && (err.code || err.errno);
+  const msg = String((err && err.message) || err || "");
+  return code === "42703" || /column .*does not exist|no such column/i.test(msg);
+}
+
 let reportsTableReady = null;
-function ensureReportsTable(db) {
-  if (!reportsTableReady) {
-    reportsTableReady = (async () => {
-      await db.query(`CREATE TABLE IF NOT EXISTS reports (
+
+async function runReportsMigration(db) {
+  /* اتصال واحد مخصص: SET LOCAL بيسري على نفس الاتصال وبيرجع لوحده بعد الـCOMMIT */
+  let client = null;
+  try {
+    if (typeof db.connect === "function") client = await db.connect();
+  } catch (e) { client = null; }
+  const q = (sql) => (client ? client.query(sql) : db.query(sql));
+  let inTx = false;
+  try {
+    if (client) {
+      await q("BEGIN");
+      inTx = true;
+      await q("SET LOCAL lock_timeout = '" + DB_LOCK_TIMEOUT + "'");
+      await q("SET LOCAL statement_timeout = '" + DB_STATEMENT_TIMEOUT + "'");
+    }
+    await q(`CREATE TABLE IF NOT EXISTS reports (
         user_id text NOT NULL,
         id text NOT NULL,
         title text NOT NULL DEFAULT '',
@@ -171,17 +220,57 @@ function ensureReportsTable(db) {
         updated_at bigint NOT NULL,
         PRIMARY KEY (user_id, id)
       )`);
-      await db.query("CREATE INDEX IF NOT EXISTS reports_user_idx ON reports (user_id)");
-      /* الجدول موجود في الإنتاج من غير عمودين صاحب الكشف، فبيتضافوا هنا مرة واحدة */
-      for (const stmt of [
-        "ALTER TABLE reports ADD COLUMN IF NOT EXISTS created_by text NOT NULL DEFAULT ''",
-        "ALTER TABLE reports ADD COLUMN IF NOT EXISTS created_by_name text NOT NULL DEFAULT ''"
-      ]) {
-        try { await db.query(stmt); } catch (e) { /* قاعدة قديمة بتتخطى */ }
-      }
-    })().catch((err) => { reportsTableReady = null; throw err; });
+    await q("CREATE INDEX IF NOT EXISTS reports_user_idx ON reports (user_id)");
+    /* الجدول موجود في الإنتاج من غير عمودين صاحب الكشف، فبيتضافوا هنا مرة واحدة */
+    for (const stmt of [
+      "ALTER TABLE reports ADD COLUMN IF NOT EXISTS created_by text NOT NULL DEFAULT ''",
+      "ALTER TABLE reports ADD COLUMN IF NOT EXISTS created_by_name text NOT NULL DEFAULT ''"
+    ]) {
+      try { await q(stmt); } catch (e) { /* قاعدة قديمة أو قفل: بنكمل عادي */ }
+    }
+    if (inTx) await q("COMMIT");
+    inTx = false;
+  } catch (e) {
+    if (inTx) { try { await q("ROLLBACK"); } catch (e2) {} }
+    throw e;
+  } finally {
+    if (client && typeof client.release === "function") { try { client.release(); } catch (e) {} }
   }
+}
+
+function ensureReportsTable(db) {
+  if (reportsTableReady) return reportsTableReady;
+  reportsTableReady = withTimeout(runReportsMigration(db), MIGRATION_DEADLINE_MS, "reports-migration")
+    .then(() => true)
+    .catch((err) => {
+      console.error("[db] reports migration:", (err && err.message) || err);
+      reportsTableReady = null; /* محاولة تانية في الطلب الجاي */
+      return false;
+    });
   return reportsTableReady;
+}
+
+/* النداء بيمر من هنا: لو الترحيل اتأخر أو الجدول مقفول، الطلب بيرجع رد حقيقي
+   بدل ما يعلّق. والقراءة بتتحمل جدول قديم من غير أعمدة صاحب الكشف. */
+async function reportDb(db, run, fallback) {
+  if (Date.now() < reportsBusyUntil) {
+    const err = new Error("db_busy");
+    err.code = "DB_TIMEOUT";
+    throw err;
+  }
+  await ensureReportsTable(db);
+  try {
+    return await withTimeout(run(), DB_OP_TIMEOUT_MS, "reports-op");
+  } catch (err) {
+    if (err && err.code === "DB_TIMEOUT") {
+      reportsBusyUntil = Date.now() + 30000;
+      throw err;
+    }
+    if (fallback && isMissingColumn(err)) {
+      return await withTimeout(fallback(), DB_OP_TIMEOUT_MS, "reports-op-fallback");
+    }
+    throw err;
+  }
 }
 
 function codeEmailHtml(code, minutes) {
@@ -550,16 +639,16 @@ const OPS = {
 
   async listReports(req, res, p, id, user) {
     const db = getPool();
-    await ensureReportsTable(db);
     const isAdminUser = user.role === "admin";
-    const { rows } = isAdminUser
-      ? await db.query(
-        "SELECT r.id, r.title, r.user_id, r.created_by, r.created_by_name, r.created_at, r.updated_at, r.bytes, u.email AS owner_email, u.name AS owner_name FROM reports r LEFT JOIN users u ON u.id = r.user_id ORDER BY r.updated_at DESC"
-      )
-      : await db.query(
-        "SELECT id, title, user_id, created_by, created_by_name, created_at, updated_at, bytes FROM reports WHERE user_id = $1 ORDER BY updated_at DESC",
-        [user.id]
-      );
+    const withOwner = isAdminUser
+      ? "SELECT r.id, r.title, r.user_id, r.created_by, r.created_by_name, r.created_at, r.updated_at, r.bytes, u.email AS owner_email, u.name AS owner_name FROM reports r LEFT JOIN users u ON u.id = r.user_id ORDER BY r.updated_at DESC"
+      : "SELECT id, title, user_id, created_by, created_by_name, created_at, updated_at, bytes FROM reports WHERE user_id = $1 ORDER BY updated_at DESC";
+    /* جدول قديم قبل ما يتضاف عمودَي صاحب الكشف: نفس القراءة من غيرهم */
+    const plain = isAdminUser
+      ? "SELECT r.id, r.title, r.user_id, r.created_at, r.updated_at, r.bytes, u.email AS owner_email, u.name AS owner_name FROM reports r LEFT JOIN users u ON u.id = r.user_id ORDER BY r.updated_at DESC"
+      : "SELECT id, title, user_id, created_at, updated_at, bytes FROM reports WHERE user_id = $1 ORDER BY updated_at DESC";
+    const params = isAdminUser ? [] : [user.id];
+    const { rows } = await reportDb(db, () => db.query(withOwner, params), () => db.query(plain, params));
     res.json({
       count: rows.length,
       scope: isAdminUser ? "all" : "own",
@@ -582,13 +671,19 @@ const OPS = {
     const reportId = String(p.id || "").trim();
     if (!reportId) return fail(res, 400, "رقم الكشف مطلوب");
     const db = getPool();
-    await ensureReportsTable(db);
     const isAdminUser = user.role === "admin";
     const ownerId = String(p.ownerId || "").trim();
     const cols = "SELECT id,title,payload,user_id,created_by,created_by_name,created_at,updated_at FROM reports WHERE id = $1";
-    const { rows } = isAdminUser
-      ? await db.query(ownerId ? cols + " AND user_id = $2" : cols, ownerId ? [reportId, ownerId] : [reportId])
-      : await db.query(cols + " AND user_id = $2", [reportId, user.id]);
+    const plain = "SELECT id,title,payload,user_id,created_at,updated_at FROM reports WHERE id = $1";
+    const { rows } = await reportDb(
+      db,
+      () => (isAdminUser
+        ? db.query(ownerId ? cols + " AND user_id = $2" : cols, ownerId ? [reportId, ownerId] : [reportId])
+        : db.query(cols + " AND user_id = $2", [reportId, user.id])),
+      () => (isAdminUser
+        ? db.query(ownerId ? plain + " AND user_id = $2" : plain, ownerId ? [reportId, ownerId] : [reportId])
+        : db.query(plain + " AND user_id = $2", [reportId, user.id]))
+    );
     const row = rows[0];
     if (!row) return fail(res, 404, "الكشف غير موجود");
     let payload = null;
@@ -678,6 +773,40 @@ const OPS = {
     const upd = await db.query("UPDATE users SET active = NOT active WHERE id = $1 RETURNING active", [u.id]);
     await db.query("INSERT INTO login_logs (email,status) VALUES ($1,$2)", [u.email, upd.rows[0].active ? "ADMIN_ENABLE" : "ADMIN_DISABLE"]);
     res.json({ active: upd.rows[0].active });
+  },
+
+  /* فحص صحة القاعدة من غير توكن: أوقات ونتائج بس، مفيش أي بيانات.
+     الغرض إن أي حد يقدر يتأكد من بره إن مسار الكشوف بيرد ولا بيعلّق. */
+  async diag(req, res) {
+    const db = getPool();
+    const steps = [];
+    const run = async (name, sql) => {
+      const t0 = Date.now();
+      try {
+        const r = await withTimeout(db.query(sql), 8000, name);
+        const row = (r && r.rows && r.rows[0]) || {};
+        const value = Object.keys(row).length ? Object.values(row)[0] : null;
+        steps.push({ name, ok: true, ms: Date.now() - t0, value: value === null || value === undefined ? null : String(value).slice(0, 60) });
+        return true;
+      } catch (e) {
+        steps.push({ name, ok: false, ms: Date.now() - t0, error: String((e && e.message) || e).slice(0, 160) });
+        return false;
+      }
+    };
+    await run("db", "SELECT 1 AS one");
+    const t0 = Date.now();
+    try {
+      const r = await withTimeout(db.query("SELECT count(*)::int AS n FROM reports"), 8000, "reports");
+      steps.push({ name: "reportsRead", ok: true, ms: Date.now() - t0, value: String(r.rows[0].n) });
+    } catch (e) {
+      if (isMissingTable(e)) {
+        /* الجدول بيتعمل مع أول عملية كشوف، فغيابه مش عطل */
+        steps.push({ name: "reportsRead", ok: true, ms: Date.now() - t0, value: "table-missing" });
+      } else {
+        steps.push({ name: "reportsRead", ok: false, ms: Date.now() - t0, error: String((e && e.message) || e).slice(0, 160) });
+      }
+    }
+    res.json({ ok: steps.every((s) => s.ok), steps });
   }
 };
 
@@ -707,6 +836,27 @@ const AUTH_LIMITERS = {
   passwordChangeVerify: verifyCodeLimiter,
   passwordChangeResend: resendCodeLimiter
 };
+
+/* كل عملية كشوف ليها سقف زمني: لو القاعدة معلّقة، الطلب بيرجع 503 برسالة واضحة
+   بدل ما يعلّق لحد مهلة التطبيق. وأول تعليق بيوقف المسار 30 ثانية عشان الطلبات
+   ما تتراكمش على نفس القفل. */
+async function guardedOp(op, fn, req, res, payload, id, user) {
+  if (!REPORT_OPS.has(op)) return fn(req, res, payload, id, user);
+  if (Date.now() < reportsBusyUntil) {
+    return fail(res, 503, "قاعدة البيانات مش بترد دلوقتي. حاول تاني بعد شوية.");
+  }
+  try {
+    return await withTimeout(Promise.resolve(fn(req, res, payload, id, user)), DB_OP_TIMEOUT_MS + 5000, op);
+  } catch (e) {
+    if (e && e.code === "DB_TIMEOUT") {
+      console.error("[db] report op timed out:", op);
+      reportsBusyUntil = Date.now() + 30000;
+      if (!res.headersSent) return fail(res, 503, "قاعدة البيانات مش بترد دلوقتي. حاول تاني بعد شوية.");
+      return;
+    }
+    throw e;
+  }
+}
 
 app.post("/api", async (req, res) => {
   const op = String((req.body && req.body.op) || "");
@@ -745,7 +895,7 @@ app.post("/api", async (req, res) => {
         user.email = row.email;
       }
       const limiter = AUTH_LIMITERS[op] || verifyCodeLimiter;
-      return limiter(req, res, () => fn(req, res, payload, id, user));
+      return limiter(req, res, () => guardedOp(op, fn, req, res, payload, id, user));
     }
     const limiter = op === "login" ? loginLimiter : op === "register" ? registerLimiter : op === "forgot" ? forgotLimiter : op === "reset" ? resetLimiter : null;
     if (limiter) return limiter(req, res, () => fn(req, res, payload, id));
