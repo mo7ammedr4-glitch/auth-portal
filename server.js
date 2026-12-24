@@ -61,6 +61,23 @@ app.use((req, res, next) => {
   res.setHeader("Referrer-Policy", "no-referrer");
   next();
 });
+/* التطبيق بيحمّل صفحته من سيرفر محلي على 127.0.0.1، فنداء الـAPI من الصفحة
+   بيبقى cross-origin. الـCORS ده بيسمح للمتصفح (Chromium) إنه ينفّذ النداء بنفسه
+   لما مسار البريدج يتأخر — والشبكة بتاعة Chromium بتجرب IPv4 وIPv6 مع بعض، فمش
+   بتعلّق لو IPv6 مش متاح. التوكن بيتحط في الهيدر مش في كوكي، فمفيش كوكيز بتتبعت
+   مع ACAO *، واللي مش معاه توكن سليم بياخد 401 زي أي حد تاني. */
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  "Access-Control-Max-Age": "600"
+};
+app.use((req, res, next) => {
+  for (const k of Object.keys(CORS_HEADERS)) res.setHeader(k, CORS_HEADERS[k]);
+  if (req.method === "OPTIONS") return res.status(204).end();
+  next();
+});
+
 app.use(express.json({ limit: "8mb" })); /* كشوف فيها صور بتتبعت كـJSON، فالسقف اتوسّع */
 
 /* ====== صلاحيات المدير ======
