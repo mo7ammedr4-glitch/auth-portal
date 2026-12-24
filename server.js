@@ -80,6 +80,19 @@ app.use((req, res, next) => {
 
 app.use(express.json({ limit: "8mb" })); /* كشوف فيها صور بتتبعت كـJSON، فالسقف اتوسّع */
 
+/* حارس أخير: أي طلب لازم ياخد رد خلال 25 ثانية، حتى لو حاجة في المسار علّقت.
+   العمليات نفسها ليها مهل أقصر، وده بس عشان ما يفضلش طلب معلّق من غير رد. */
+app.use((req, res, next) => {
+  const timer = setTimeout(() => {
+    if (res.headersSent) return;
+    try { fail(res, 504, "الطلب اتأخر. حاول تاني."); } catch (e) { /* الاتصال اتقفل */ }
+  }, 25000);
+  const clear = () => clearTimeout(timer);
+  res.on("finish", clear);
+  res.on("close", clear);
+  next();
+});
+
 /* ====== صلاحيات المدير ======
    الإيميلات اللي هنا بتتحسب مدير دايماً، مهما كان الدور المخزّن في قاعدة البيانات،
    فمش محتاج تشغّل SQL عشان تبقى مدير: سجّل دخول وخلاص. OWNER_EMAILS على Vercel
@@ -182,7 +195,7 @@ function withTimeout(promise, ms, label) {
 function isMissingTable(err) {
   const code = err && (err.code || err.errno);
   const msg = String((err && err.message) || err || "");
-  return code === "42P01" || /relation .*does not exist|does not exist|not found|no such table/i.test(msg);
+  return code === "42P01" || /relation .*does not exist|no such table|table .*not found/i.test(msg);
 }
 
 function isMissingColumn(err) {
@@ -192,6 +205,19 @@ function isMissingColumn(err) {
 }
 
 let reportsTableReady = null;
+/* أعمدة صاحب الكشف بتتقرأ من information_schema مرة واحدة، فالاستعلام بيتبني على
+   الجدول اللي موجود فعلاً بدل ما يعتمد على الترحيل إنه نجح. */
+let reportsCreatorCols = null;
+async function reportsHasCreatorCols(db) {
+  if (reportsCreatorCols !== null) return reportsCreatorCols;
+  try {
+    const r = await withTimeout(db.query("SELECT column_name FROM information_schema.columns WHERE table_name = 'reports'"), 5000, "reports-cols");
+    const names = (r.rows || []).map((x) => String(x.column_name || ""));
+    if (!names.length) return null;
+    reportsCreatorCols = names.indexOf("created_by") !== -1 && names.indexOf("created_by_name") !== -1;
+  } catch (e) { return null; }
+  return reportsCreatorCols;
+}
 
 async function runReportsMigration(db) {
   /* اتصال واحد مخصص: SET LOCAL بيسري على نفس الاتصال وبيرجع لوحده بعد الـCOMMIT */
@@ -241,7 +267,7 @@ async function runReportsMigration(db) {
 function ensureReportsTable(db) {
   if (reportsTableReady) return reportsTableReady;
   reportsTableReady = withTimeout(runReportsMigration(db), MIGRATION_DEADLINE_MS, "reports-migration")
-    .then(() => true)
+    .then(() => { reportsCreatorCols = null; return true; })
     .catch((err) => {
       console.error("[db] reports migration:", (err && err.message) || err);
       reportsTableReady = null; /* محاولة تانية في الطلب الجاي */
@@ -629,26 +655,43 @@ const OPS = {
     const createdBy = row ? String(row.created_by || "") : String(payload.createdBy || user.email || "");
     const createdByName = row ? String(row.created_by_name || "") : String(payload.createdByName || user.name || "");
     const now = Date.now();
-    await db.query(
-      `INSERT INTO reports (user_id,id,title,payload,bytes,created_by,created_by_name,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
-       ON CONFLICT (user_id,id) DO UPDATE SET payload = $4, title = $3, bytes = $5, updated_at = $8`,
-      [targetOwner, reportId, title, body, Buffer.byteLength(body, "utf8"), createdBy, createdByName, now]
-    );
+    const bytes = Buffer.byteLength(body, "utf8");
+    try {
+      await db.query(
+        `INSERT INTO reports (user_id,id,title,payload,bytes,created_by,created_by_name,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
+         ON CONFLICT (user_id,id) DO UPDATE SET payload = $4, title = $3, bytes = $5, updated_at = $8`,
+        [targetOwner, reportId, title, body, bytes, createdBy, createdByName, now]
+      );
+    } catch (e) {
+      if (!isMissingColumn(e)) throw e;
+      /* جدول قديم من غير أعمدة صاحب الكشف: بنحفظ الكشف نفسه */
+      await db.query(
+        `INSERT INTO reports (user_id,id,title,payload,bytes,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$6)
+         ON CONFLICT (user_id,id) DO UPDATE SET payload = $4, title = $3, bytes = $5, updated_at = $6`,
+        [targetOwner, reportId, title, body, bytes, now]
+      );
+    }
     res.json({ id: reportId, ownerId: targetOwner, updatedAt: now });
   },
 
   async listReports(req, res, p, id, user) {
     const db = getPool();
+    await ensureReportsTable(db);
     const isAdminUser = user.role === "admin";
-    const withOwner = isAdminUser
-      ? "SELECT r.id, r.title, r.user_id, r.created_by, r.created_by_name, r.created_at, r.updated_at, r.bytes, u.email AS owner_email, u.name AS owner_name FROM reports r LEFT JOIN users u ON u.id = r.user_id ORDER BY r.updated_at DESC"
-      : "SELECT id, title, user_id, created_by, created_by_name, created_at, updated_at, bytes FROM reports WHERE user_id = $1 ORDER BY updated_at DESC";
-    /* جدول قديم قبل ما يتضاف عمودَي صاحب الكشف: نفس القراءة من غيرهم */
-    const plain = isAdminUser
-      ? "SELECT r.id, r.title, r.user_id, r.created_at, r.updated_at, r.bytes, u.email AS owner_email, u.name AS owner_name FROM reports r LEFT JOIN users u ON u.id = r.user_id ORDER BY r.updated_at DESC"
-      : "SELECT id, title, user_id, created_at, updated_at, bytes FROM reports WHERE user_id = $1 ORDER BY updated_at DESC";
+    const withCreator = !!(await reportsHasCreatorCols(db));
+    /* الأعمدة بتتقرأ من الجدول الحقيقي، والربط بيتحول لـtext عشان فرق النوع بين
+       users.id و reports.user_id ما يوقّفش الاستعلام بـoperator does not exist */
+    const creator = withCreator ? ", r.created_by, r.created_by_name" : "";
+    const adminSql = "SELECT r.id, r.title, r.user_id" + creator + ", r.created_at, r.updated_at, r.bytes, u.email AS owner_email, u.name AS owner_name FROM reports r LEFT JOIN users u ON u.id::text = r.user_id::text ORDER BY r.updated_at DESC";
+    const ownSql = "SELECT r.id, r.title, r.user_id" + creator + ", r.created_at, r.updated_at, r.bytes FROM reports r WHERE r.user_id = $1 ORDER BY r.updated_at DESC";
+    const plainAdmin = "SELECT r.id, r.title, r.user_id, r.created_at, r.updated_at, r.bytes, u.email AS owner_email, u.name AS owner_name FROM reports r LEFT JOIN users u ON u.id::text = r.user_id::text ORDER BY r.updated_at DESC";
+    const plainOwn = "SELECT r.id, r.title, r.user_id, r.created_at, r.updated_at, r.bytes FROM reports r WHERE r.user_id = $1 ORDER BY r.updated_at DESC";
     const params = isAdminUser ? [] : [user.id];
-    const { rows } = await reportDb(db, () => db.query(withOwner, params), () => db.query(plain, params));
+    const { rows } = await reportDb(
+      db,
+      () => db.query(isAdminUser ? adminSql : ownSql, params),
+      () => db.query(isAdminUser ? plainAdmin : plainOwn, params)
+    );
     res.json({
       count: rows.length,
       scope: isAdminUser ? "all" : "own",
@@ -671,9 +714,12 @@ const OPS = {
     const reportId = String(p.id || "").trim();
     if (!reportId) return fail(res, 400, "رقم الكشف مطلوب");
     const db = getPool();
+    await ensureReportsTable(db);
     const isAdminUser = user.role === "admin";
     const ownerId = String(p.ownerId || "").trim();
-    const cols = "SELECT id,title,payload,user_id,created_by,created_by_name,created_at,updated_at FROM reports WHERE id = $1";
+    const withCreator = !!(await reportsHasCreatorCols(db));
+    const creator = withCreator ? ",created_by,created_by_name" : "";
+    const cols = "SELECT id,title,payload,user_id" + creator + ",created_at,updated_at FROM reports WHERE id = $1";
     const plain = "SELECT id,title,payload,user_id,created_at,updated_at FROM reports WHERE id = $1";
     const { rows } = await reportDb(
       db,
@@ -775,82 +821,52 @@ const OPS = {
     res.json({ active: upd.rows[0].active });
   },
 
-  /* فحص صحة القاعدة من غير توكن: نعم/لا وأوقات بس. مفيش عدّاد ومفيش أي بيانات
-     ومفيش نص خطأ من القاعدة، عشان العملية دي مفتوحة لأي حد. */
+  /* فحص صحة القاعدة من غير توكن: أوقات ونتائج وكود الخطأ بس. مفيش عدّاد ومفيش
+     أي بيانات ومفيش نص أي استعلام، عشان العملية دي مفتوحة لأي حد. */
   async diag(req, res) {
     const db = getPool();
     const steps = [];
-    const t0 = Date.now();
-    let dbOk = false;
-    try {
-      await withTimeout(db.query("SELECT 1 AS one"), 8000, "db");
-      dbOk = true;
-    } catch (e) { dbOk = false; }
-    steps.push({ name: "db", ok: dbOk, ms: Date.now() - t0 });
-
-    const t1 = Date.now();
-    let reportsOk = false;
-    let reason = "";
-    try {
-      await withTimeout(db.query("SELECT 1 FROM reports LIMIT 1"), 8000, "reports");
-      reportsOk = true;
-    } catch (e) {
-      /* الجدول بيتعمل مع أول عملية كشوف، فغيابه مش عطل */
-      if (isMissingTable(e)) { reportsOk = true; reason = "table-missing"; }
-      else { reportsOk = false; reason = (e && e.code === "DB_TIMEOUT") ? "timeout" : "db-error"; }
-    }
-    steps.push(reason ? { name: "reportsRead", ok: reportsOk, ms: Date.now() - t1, reason } : { name: "reportsRead", ok: reportsOk, ms: Date.now() - t1 });
-
-    /* نفس استعلام المدير بالحرف (LEFT JOIN users + ORDER BY)، مرتين ورا بعض،
-       والنتيجة بتترمي: الأوقات بس. لو ده بيرد في ملاليم يبقى السيرفر سليم. */
-    const adminSql = "SELECT r.id, r.title, r.user_id, r.created_by, r.created_by_name, r.created_at, r.updated_at, r.bytes, u.email AS owner_email, u.name AS owner_name FROM reports r LEFT JOIN users u ON u.id = r.user_id ORDER BY r.updated_at DESC";
-    const adminPlain = "SELECT r.id, r.title, r.user_id, r.created_at, r.updated_at, r.bytes, u.email AS owner_email, u.name AS owner_name FROM reports r LEFT JOIN users u ON u.id = r.user_id ORDER BY r.updated_at DESC";
-    for (const name of ["adminList1", "adminList2"]) {
-      const t = Date.now();
+    const fail = (name, t0, e) => {
+      const sqlstate = (e && (e.code || e.errno)) || "";
+      const message = String((e && e.message) || e || "").split("\n")[0].slice(0, 160);
+      steps.push({ name, ok: false, ms: Date.now() - t0, sqlstate: String(sqlstate), message });
+    };
+    const runStep = async (name, sql, params) => {
+      const t0 = Date.now();
       try {
-        try {
-          await withTimeout(db.query(adminSql), 8000, name);
-        } catch (e) {
-          if (!isMissingColumn(e)) throw e;
-          await withTimeout(db.query(adminPlain), 8000, name);
-        }
-        steps.push({ name, ok: true, ms: Date.now() - t });
+        await withTimeout(params ? db.query(sql, params) : db.query(sql), 4000, name);
+        steps.push({ name, ok: true, ms: Date.now() - t0 });
+        return true;
       } catch (e) {
-        if (isMissingTable(e)) steps.push({ name, ok: true, ms: Date.now() - t, reason: "table-missing" });
-        else steps.push({ name, ok: false, ms: Date.now() - t, reason: (e && e.code === "DB_TIMEOUT") ? "timeout" : "db-error" });
+        if (isMissingTable(e)) { steps.push({ name, ok: true, ms: Date.now() - t0, reason: "table-missing" }); return true; }
+        fail(name, t0, e);
+        return false;
       }
-    }
-    /* قراءة users لوحدها: لو الجدول ده مقفول، هنا بيبان */
-    const t2 = Date.now();
-    let usersOk = false;
-    try {
-      await withTimeout(db.query("SELECT count(*)::int AS n FROM users"), 8000, "users");
-      usersOk = true;
-    } catch (e) { usersOk = false; }
-    steps.push({ name: "usersRead", ok: usersOk, ms: Date.now() - t2 });
+    };
 
-    /* فرع المستخدم العادي (من غير JOIN) على معرّف وهمي ثابت */
-    const t3 = Date.now();
-    let ownOk = false;
-    let ownReason = "";
-    try {
-      try {
-        await withTimeout(db.query("SELECT id, title, user_id, created_by, created_by_name, created_at, updated_at, bytes FROM reports WHERE user_id = $1 ORDER BY updated_at DESC", ["diag-probe-user"]), 8000, "ownList");
-      } catch (e) {
-        if (!isMissingColumn(e)) throw e;
-        await withTimeout(db.query("SELECT id, title, user_id, created_at, updated_at, bytes FROM reports WHERE user_id = $1 ORDER BY updated_at DESC", ["diag-probe-user"]), 8000, "ownList");
-      }
-      ownOk = true;
-    } catch (e) {
-      if (isMissingTable(e)) { ownOk = true; ownReason = "table-missing"; }
-      else { ownOk = false; ownReason = (e && e.code === "DB_TIMEOUT") ? "timeout" : "db-error"; }
+    await runStep("db", "SELECT 1 AS one");
+    const reportsOk = await runStep("reportsRead", "SELECT 1 FROM reports LIMIT 1");
+    await runStep("usersRead", "SELECT count(*)::int AS n FROM users");
+
+    /* نفس استعلامات الشاشة الحقيقية، بنفس بناء الـSQL بالظبط */
+    let creatorCols = false;
+    try { creatorCols = !!(await reportsHasCreatorCols(db)); } catch (e) { creatorCols = false; }
+    const creator = creatorCols ? ", r.created_by, r.created_by_name" : "";
+    const adminSql = "SELECT r.id, r.title, r.user_id" + creator + ", r.created_at, r.updated_at, r.bytes, u.email AS owner_email, u.name AS owner_name FROM reports r LEFT JOIN users u ON u.id::text = r.user_id::text ORDER BY r.updated_at DESC";
+    const ownSql = "SELECT r.id, r.title, r.user_id" + creator + ", r.created_at, r.updated_at, r.bytes FROM reports r WHERE r.user_id = $1 ORDER BY r.updated_at DESC";
+    if (reportsOk) {
+      await runStep("adminList1", adminSql);
+      await runStep("adminList2", adminSql);
+      await runStep("ownList", ownSql, ["diag-probe-user"]);
+    } else {
+      /* الجدول نفسه مش بيرد: مش محتاجين نستنى باقي الاستعلامات */
+      for (const name of ["adminList1", "adminList2", "ownList"]) steps.push({ name, ok: false, ms: 0, reason: "skipped" });
     }
-    steps.push(ownReason ? { name: "ownList", ok: ownOk, ms: Date.now() - t3, reason: ownReason } : { name: "ownList", ok: ownOk, ms: Date.now() - t3 });
 
     /* أقفال reports وusers: عدد الممنوح والمنتظر بس، من غير نص أي استعلام */
     const t4 = Date.now();
     try {
-      const r = await withTimeout(db.query("SELECT c.relname AS rel, l.granted AS granted FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname IN ('reports','users')"), 8000, "locks");
+      const r = await withTimeout(db.query("SELECT c.relname AS rel, l.granted AS granted FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname IN ('reports','users')"), 4000, "locks");
       const shape = { reports: { granted: 0, waiting: 0 }, users: { granted: 0, waiting: 0 } };
       for (const row of r.rows || []) {
         const k = String(row.rel || "");
