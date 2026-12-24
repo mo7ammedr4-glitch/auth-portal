@@ -775,36 +775,92 @@ const OPS = {
     res.json({ active: upd.rows[0].active });
   },
 
-  /* فحص صحة القاعدة من غير توكن: أوقات ونتائج بس، مفيش أي بيانات.
-     الغرض إن أي حد يقدر يتأكد من بره إن مسار الكشوف بيرد ولا بيعلّق. */
+  /* فحص صحة القاعدة من غير توكن: نعم/لا وأوقات بس. مفيش عدّاد ومفيش أي بيانات
+     ومفيش نص خطأ من القاعدة، عشان العملية دي مفتوحة لأي حد. */
   async diag(req, res) {
     const db = getPool();
     const steps = [];
-    const run = async (name, sql) => {
-      const t0 = Date.now();
-      try {
-        const r = await withTimeout(db.query(sql), 8000, name);
-        const row = (r && r.rows && r.rows[0]) || {};
-        const value = Object.keys(row).length ? Object.values(row)[0] : null;
-        steps.push({ name, ok: true, ms: Date.now() - t0, value: value === null || value === undefined ? null : String(value).slice(0, 60) });
-        return true;
-      } catch (e) {
-        steps.push({ name, ok: false, ms: Date.now() - t0, error: String((e && e.message) || e).slice(0, 160) });
-        return false;
-      }
-    };
-    await run("db", "SELECT 1 AS one");
     const t0 = Date.now();
+    let dbOk = false;
     try {
-      const r = await withTimeout(db.query("SELECT count(*)::int AS n FROM reports"), 8000, "reports");
-      steps.push({ name: "reportsRead", ok: true, ms: Date.now() - t0, value: String(r.rows[0].n) });
+      await withTimeout(db.query("SELECT 1 AS one"), 8000, "db");
+      dbOk = true;
+    } catch (e) { dbOk = false; }
+    steps.push({ name: "db", ok: dbOk, ms: Date.now() - t0 });
+
+    const t1 = Date.now();
+    let reportsOk = false;
+    let reason = "";
+    try {
+      await withTimeout(db.query("SELECT 1 FROM reports LIMIT 1"), 8000, "reports");
+      reportsOk = true;
     } catch (e) {
-      if (isMissingTable(e)) {
-        /* الجدول بيتعمل مع أول عملية كشوف، فغيابه مش عطل */
-        steps.push({ name: "reportsRead", ok: true, ms: Date.now() - t0, value: "table-missing" });
-      } else {
-        steps.push({ name: "reportsRead", ok: false, ms: Date.now() - t0, error: String((e && e.message) || e).slice(0, 160) });
+      /* الجدول بيتعمل مع أول عملية كشوف، فغيابه مش عطل */
+      if (isMissingTable(e)) { reportsOk = true; reason = "table-missing"; }
+      else { reportsOk = false; reason = (e && e.code === "DB_TIMEOUT") ? "timeout" : "db-error"; }
+    }
+    steps.push(reason ? { name: "reportsRead", ok: reportsOk, ms: Date.now() - t1, reason } : { name: "reportsRead", ok: reportsOk, ms: Date.now() - t1 });
+
+    /* نفس استعلام المدير بالحرف (LEFT JOIN users + ORDER BY)، مرتين ورا بعض،
+       والنتيجة بتترمي: الأوقات بس. لو ده بيرد في ملاليم يبقى السيرفر سليم. */
+    const adminSql = "SELECT r.id, r.title, r.user_id, r.created_by, r.created_by_name, r.created_at, r.updated_at, r.bytes, u.email AS owner_email, u.name AS owner_name FROM reports r LEFT JOIN users u ON u.id = r.user_id ORDER BY r.updated_at DESC";
+    const adminPlain = "SELECT r.id, r.title, r.user_id, r.created_at, r.updated_at, r.bytes, u.email AS owner_email, u.name AS owner_name FROM reports r LEFT JOIN users u ON u.id = r.user_id ORDER BY r.updated_at DESC";
+    for (const name of ["adminList1", "adminList2"]) {
+      const t = Date.now();
+      try {
+        try {
+          await withTimeout(db.query(adminSql), 8000, name);
+        } catch (e) {
+          if (!isMissingColumn(e)) throw e;
+          await withTimeout(db.query(adminPlain), 8000, name);
+        }
+        steps.push({ name, ok: true, ms: Date.now() - t });
+      } catch (e) {
+        if (isMissingTable(e)) steps.push({ name, ok: true, ms: Date.now() - t, reason: "table-missing" });
+        else steps.push({ name, ok: false, ms: Date.now() - t, reason: (e && e.code === "DB_TIMEOUT") ? "timeout" : "db-error" });
       }
+    }
+    /* قراءة users لوحدها: لو الجدول ده مقفول، هنا بيبان */
+    const t2 = Date.now();
+    let usersOk = false;
+    try {
+      await withTimeout(db.query("SELECT count(*)::int AS n FROM users"), 8000, "users");
+      usersOk = true;
+    } catch (e) { usersOk = false; }
+    steps.push({ name: "usersRead", ok: usersOk, ms: Date.now() - t2 });
+
+    /* فرع المستخدم العادي (من غير JOIN) على معرّف وهمي ثابت */
+    const t3 = Date.now();
+    let ownOk = false;
+    let ownReason = "";
+    try {
+      try {
+        await withTimeout(db.query("SELECT id, title, user_id, created_by, created_by_name, created_at, updated_at, bytes FROM reports WHERE user_id = $1 ORDER BY updated_at DESC", ["diag-probe-user"]), 8000, "ownList");
+      } catch (e) {
+        if (!isMissingColumn(e)) throw e;
+        await withTimeout(db.query("SELECT id, title, user_id, created_at, updated_at, bytes FROM reports WHERE user_id = $1 ORDER BY updated_at DESC", ["diag-probe-user"]), 8000, "ownList");
+      }
+      ownOk = true;
+    } catch (e) {
+      if (isMissingTable(e)) { ownOk = true; ownReason = "table-missing"; }
+      else { ownOk = false; ownReason = (e && e.code === "DB_TIMEOUT") ? "timeout" : "db-error"; }
+    }
+    steps.push(ownReason ? { name: "ownList", ok: ownOk, ms: Date.now() - t3, reason: ownReason } : { name: "ownList", ok: ownOk, ms: Date.now() - t3 });
+
+    /* أقفال reports وusers: عدد الممنوح والمنتظر بس، من غير نص أي استعلام */
+    const t4 = Date.now();
+    try {
+      const r = await withTimeout(db.query("SELECT c.relname AS rel, l.granted AS granted FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname IN ('reports','users')"), 8000, "locks");
+      const shape = { reports: { granted: 0, waiting: 0 }, users: { granted: 0, waiting: 0 } };
+      for (const row of r.rows || []) {
+        const k = String(row.rel || "");
+        if (!shape[k]) continue;
+        if (row.granted) shape[k].granted += 1;
+        else shape[k].waiting += 1;
+      }
+      steps.push({ name: "locks", ok: true, ms: Date.now() - t4, reports: shape.reports, users: shape.users });
+    } catch (e) {
+      steps.push({ name: "locks", ok: true, ms: Date.now() - t4, reason: "unavailable" });
     }
     res.json({ ok: steps.every((s) => s.ok), steps });
   }
